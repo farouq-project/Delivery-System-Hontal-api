@@ -36,6 +36,9 @@ use App\Http\Controllers\Api\V1\Kirim\DepotController;
 use App\Http\Controllers\Api\V1\Kirim\KirimOrderController;
 use App\Http\Controllers\Api\V1\Kirim\KirimDispatchController;
 use App\Http\Controllers\Api\V1\Kirim\KirimCreditController;
+use App\Http\Controllers\Api\V1\Inventory\ProductController as InventoryProductController;
+use App\Http\Controllers\Api\V1\Inventory\StockController;
+use App\Http\Controllers\Api\V1\Pos\PosController;
 use Illuminate\Support\Facades\Route;
 
 // ─── PUBLIC ROUTES (no auth) ──────────────────────────────────────────────────
@@ -426,6 +429,37 @@ Route::prefix('v1')->group(function () {
 
             // Admin top-up
             Route::post('topup',                       [KirimDispatchController::class, 'topup']);
+        });
+
+    // ─── INVENTORY (feature-gated per merchant: `inventory`) ──────────
+    // kasir can read stock; only owner/platform roles can change products or stock.
+    Route::middleware(['auth:sanctum', 'role:super_admin,developer,merchant_owner,kasir', 'feature:inventory'])
+        ->prefix('inventory')
+        ->group(function () {
+            Route::get('summary',            [StockController::class, 'summary']);
+            Route::get('products',           [InventoryProductController::class, 'index']);
+            Route::get('products/{product}', [InventoryProductController::class, 'show']);
+            Route::get('movements',          [StockController::class, 'movements']);
+
+            Route::middleware('role:super_admin,developer,merchant_owner')->group(function () {
+                Route::post('products',              [InventoryProductController::class, 'store']);
+                Route::post('products/bulk',         [InventoryProductController::class, 'bulk']);
+                Route::put('products/{product}',     [InventoryProductController::class, 'update']);
+                Route::delete('products/{product}',  [InventoryProductController::class, 'destroy']);
+                Route::post('stock-in',              [StockController::class, 'stockIn']);
+                Route::post('stock-out',             [StockController::class, 'stockOut']);
+                Route::post('adjustments',           [StockController::class, 'adjust']);
+            });
+        });
+
+    // ─── POS / KASIR (feature-gated per merchant: `pos`) ─────────────
+    Route::middleware(['auth:sanctum', 'role:super_admin,developer,merchant_owner,kasir', 'feature:pos'])
+        ->prefix('pos')
+        ->group(function () {
+            Route::get('products',                   [PosController::class, 'products']);
+            Route::get('transactions',               [PosController::class, 'index']);
+            Route::post('transactions',              [PosController::class, 'store']);
+            Route::get('transactions/{transaction}', [PosController::class, 'show']);
         });
 
     // ─── DRIVER APP ROUTES ────────────────────────────────────────────

@@ -19,6 +19,8 @@ class PlatformPlan extends Model
         'marketing'             => 'Marketing',
         'api_access'            => 'API Access',
         'priority_support'      => 'Priority Support',
+        'pos'                   => 'POS / Kasir',
+        'inventory'             => 'Inventory',
     ];
 
     protected $fillable = [

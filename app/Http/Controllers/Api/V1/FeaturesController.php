@@ -12,7 +12,15 @@ class FeaturesController extends Controller
 
     public function index(Request $request)
     {
-        $user = $request->user();
+        $user       = $request->user();
+        $merchantId = $user->merchant_id;
+
+        // pos/inventory are never bypassed by role: they need a real merchant with the flag on,
+        // exactly as EnsureFeatureEnabled enforces on their routes.
+        $operational = [
+            'pos'       => $merchantId ? $this->features->isEnabled($merchantId, 'pos') : false,
+            'inventory' => $merchantId ? $this->features->isEnabled($merchantId, 'inventory') : false,
+        ];
 
         if (in_array($user->role, ['super_admin', 'developer'])) {
             return response()->json(['data' => [
@@ -20,10 +28,9 @@ class FeaturesController extends Controller
                 'executive_dashboard'    => true,
                 'merchant_platform'      => true,
                 'business_intelligence'  => true,
+                ...$operational,
             ]]);
         }
-
-        $merchantId = $user->merchant_id;
 
         if (!$merchantId) {
             return response()->json(['data' => [
@@ -31,6 +38,7 @@ class FeaturesController extends Controller
                 'executive_dashboard'    => false,
                 'merchant_platform'      => false,
                 'business_intelligence'  => false,
+                ...$operational,
             ]]);
         }
 
@@ -39,6 +47,7 @@ class FeaturesController extends Controller
             'executive_dashboard'    => $this->features->isEnabled($merchantId, 'executive_dashboard'),
             'merchant_platform'      => $this->features->isEnabled($merchantId, 'merchant_platform'),
             'business_intelligence'  => $this->features->isEnabled($merchantId, 'business_intelligence'),
+            ...$operational,
         ]]);
     }
 }
