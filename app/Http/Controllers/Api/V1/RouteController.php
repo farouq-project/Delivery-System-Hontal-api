@@ -71,7 +71,7 @@ class RouteController extends Controller
     {
         $route->load(['assignments' => function ($q) {
             $q->with(['driver:id,driver_name,phone,status,current_lat,current_lng',
-                      'stops' => fn($q) => $q->with('order:id,order_number,customer_name,delivery_address,delivery_latitude,delivery_longitude,status,requested_delivery_start,requested_delivery_end,product_name')->orderBy('stop_sequence')]);
+                      'stops' => fn($q) => $q->with('order:id,order_number,customer_name,delivery_address,delivery_latitude,delivery_longitude,status,requested_delivery_start,requested_delivery_end,product_name,items')->orderBy('stop_sequence')]);
         }]);
 
         return $route;

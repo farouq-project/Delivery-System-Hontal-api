@@ -535,41 +535,7 @@ class OrderController extends Controller
             $context['driver_id'] = null;
 
             try {
-                DB::transaction(function () use ($order) {
-                    // Sistem layer: delete the stop FIRST so decrementing later stops
-                    // does not temporarily duplicate (route_assignment_id, stop_sequence).
-                    $routeStop = RouteStop::where('order_id', $order->id)->first();
-                    if ($routeStop) {
-                        $route = $routeStop->route;
-                        $routeStop->delete();
-                        RouteStop::where('route_assignment_id', $routeStop->route_assignment_id)
-                            ->where('stop_sequence', '>', $routeStop->stop_sequence)
-                            ->decrement('stop_sequence');
-                        $route?->decrement('total_stops');
-                    }
-
-                    // Kirim layer: same delete-first pattern for pooled_stops unique constraint.
-                    $pooledStop = PooledStop::where('order_id', $order->id)->first();
-                    if ($pooledStop) {
-                        $pooledRoute = $pooledStop->route;
-                        $pooledStop->delete();
-                        PooledStop::where('pooled_route_id', $pooledStop->pooled_route_id)
-                            ->where('stop_sequence', '>', $pooledStop->stop_sequence)
-                            ->decrement('stop_sequence');
-                        if ($pooledRoute && $pooledRoute->exists) {
-                            $remaining = $pooledRoute->stops()->count();
-                            $pooledRoute->update($remaining === 0
-                                ? ['status' => 'cancelled', 'total_stops' => 0]
-                                : ['total_stops' => $remaining]
-                            );
-                        }
-                    }
-
-                    // Pickup-pivot cleanup — safe no-op if table missing until migrate runs.
-                    try {
-                        DB::table('pooled_stop_orders')->where('order_id', $order->id)->delete();
-                    } catch (\Throwable) {}
-                });
+                $this->clearRoutingRecords($order);
             } catch (\Throwable $e) {
                 report($e);
                 return response()->json([
@@ -581,6 +547,104 @@ class OrderController extends Controller
         $this->orderService->transition($order, $request->status, $request->user(), $context);
 
         return response()->json(['data' => $order->fresh()]);
+    }
+
+    /**
+     * Change the status of many orders in one request. Same rules as updateStatus,
+     * applied per order; one failing order does not stop the others.
+     * The dashboard sends large selections in chunks, so one request stays well
+     * inside shared-hosting time limits.
+     */
+    public function bulkUpdateStatus(Request $request)
+    {
+        $merchantId = $request->user()->merchant_id;
+
+        $request->validate([
+            'order_ids'   => 'required|array|min:1|max:200',
+            'order_ids.*' => 'integer',
+            'status'      => 'required|in:pending,assigned,in_progress,delivered,failed,cancelled',
+            'reason'      => 'nullable|string',
+        ]);
+
+        $orders = DeliveryOrder::where('merchant_id', $merchantId)
+            ->whereIn('id', array_unique($request->order_ids))
+            ->get();
+
+        $updated = 0;
+        $skipped = 0;
+        $failed  = [];
+
+        foreach ($orders as $order) {
+            if ($order->status === $request->status) {
+                $skipped++;
+                continue;
+            }
+
+            $context = ['reason' => $request->reason];
+
+            try {
+                if ($request->status === 'pending') {
+                    $context['driver_id'] = null;
+                    $this->clearRoutingRecords($order);
+                }
+
+                $this->orderService->transition($order, $request->status, $request->user(), $context);
+                $updated++;
+            } catch (\Throwable $e) {
+                report($e);
+                $failed[] = ['id' => $order->id, 'order_number' => $order->order_number, 'message' => $e->getMessage()];
+            }
+        }
+
+        return response()->json(['data' => [
+            'updated'   => $updated,
+            'skipped'   => $skipped,
+            'not_found' => count(array_unique($request->order_ids)) - $orders->count(),
+            'failed'    => $failed,
+        ]]);
+    }
+
+    /**
+     * Remove an order from every route layer (sistem stops, Kirim pooled stops,
+     * pickup pivot) before it goes back to pending.
+     */
+    private function clearRoutingRecords(DeliveryOrder $order): void
+    {
+        DB::transaction(function () use ($order) {
+            // Sistem layer: delete the stop FIRST so decrementing later stops
+            // does not temporarily duplicate (route_assignment_id, stop_sequence).
+            $routeStop = RouteStop::where('order_id', $order->id)->first();
+            if ($routeStop) {
+                $route = $routeStop->route;
+                $routeStop->delete();
+                RouteStop::where('route_assignment_id', $routeStop->route_assignment_id)
+                    ->where('stop_sequence', '>', $routeStop->stop_sequence)
+                    ->decrement('stop_sequence');
+                $route?->decrement('total_stops');
+            }
+
+            // Kirim layer: same delete-first pattern for pooled_stops unique constraint.
+            $pooledStop = PooledStop::where('order_id', $order->id)->first();
+            if ($pooledStop) {
+                $pooledRoute = $pooledStop->route;
+                $pooledStop->delete();
+                PooledStop::where('pooled_route_id', $pooledStop->pooled_route_id)
+                    ->where('stop_sequence', '>', $pooledStop->stop_sequence)
+                    ->decrement('stop_sequence');
+                if ($pooledRoute && $pooledRoute->exists) {
+                    $remaining = $pooledRoute->stops()->count();
+                    $pooledRoute->update($remaining === 0
+                        ? ['status' => 'cancelled', 'total_stops' => 0]
+                        : ['total_stops' => $remaining]
+                    );
+                }
+            }
+
+            // Pickup-pivot cleanup — safe no-op if table missing until migrate runs.
+            try {
+                DB::table('pooled_stop_orders')->where('order_id', $order->id)->delete();
+            } catch (\Throwable) {}
+        });
     }
 
     public function history(Request $request, DeliveryOrder $order)
