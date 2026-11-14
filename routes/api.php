@@ -14,6 +14,7 @@ use App\Http\Controllers\Api\V1\DriverAppController;
 use App\Http\Controllers\Api\V1\DriverController;
 use App\Http\Controllers\Api\V1\OrderController;
 use App\Http\Controllers\Api\V1\ReportController;
+use App\Http\Controllers\Api\V1\CrmController;
 use App\Http\Controllers\Api\V1\RouteController;
 use App\Http\Controllers\Api\V1\SettingsController;
 use App\Http\Controllers\Api\V1\UserController;
@@ -146,6 +147,7 @@ Route::prefix('v1')->group(function () {
         Route::post('routes/{route}/reset-unassigned', [RouteController::class, 'resetUnassigned']);
         Route::post('routes/{route}/reoptimize',     [RouteController::class, 'reoptimize']);
         Route::patch('routes/{route}/stops/{stop}',  [RouteController::class, 'updateStop']);
+        Route::post('routes/{route}/assignments/{assignment}/reorder', [RouteController::class, 'reorderStops']);
         Route::delete('routes/{route}/stops/{stop}', [RouteController::class, 'removeStop']);
         Route::apiResource('routes', RouteController::class)->except(['store']);
 
@@ -230,6 +232,13 @@ Route::prefix('v1')->group(function () {
             Route::post('tags',            [CustomerDomainController::class, 'storeTag']);
             Route::put('tags/{tagId}',     [CustomerDomainController::class, 'updateTag']);
             Route::delete('tags/{tagId}',  [CustomerDomainController::class, 'destroyTag']);
+        });
+
+    // ─── CRM — customer buying habits (read-only) ───────────────────────
+    Route::middleware(['auth:sanctum', 'role:super_admin,merchant_owner,developer,merchant_ops'])
+        ->prefix('crm')
+        ->group(function () {
+            Route::get('customer-habits', [CrmController::class, 'customerHabits']);
         });
 
     // ─── BUSINESS INTELLIGENCE (Phase 4.1 — role-gated inside controller) ───
