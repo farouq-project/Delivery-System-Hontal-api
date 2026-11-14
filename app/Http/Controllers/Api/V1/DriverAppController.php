@@ -52,8 +52,8 @@ class DriverAppController extends Controller
         $assignment = $driver->routeAssignments()
             ->whereHas('route', fn($q) => $q->where('route_date', today()))
             ->with(['stops' => function ($q) {
+                // Stop number decides the order (routing sets it; owner/admin can change it on the live map)
                 $q->with('order:id,order_number,customer_name,customer_phone,delivery_address,delivery_latitude,delivery_longitude,delivery_notes,product_name,order_value,payment_method,assigned_at,status,requested_delivery_start,requested_delivery_end')
-                  ->orderByDesc('total_score')
                   ->orderBy('stop_sequence');
             }])
             ->first();

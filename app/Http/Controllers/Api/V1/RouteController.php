@@ -13,6 +13,7 @@ use App\Models\RouteStop;
 use App\Services\OrderService;
 use App\Services\RoutingEngine\RoutingEngineService;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 
 class RouteController extends Controller
@@ -189,26 +190,32 @@ class RouteController extends Controller
             'is_locked'            => 'nullable|boolean',
         ]);
 
-        if ($request->has('new_sequence')) {
-            $newSeq  = $request->new_sequence;
-            $oldSeq  = $stop->stop_sequence;
-            $asgmtId = $request->route_assignment_id ?? $stop->route_assignment_id;
+        abort_if((int) $stop->route_id !== (int) $route->id, 404);
 
-            if ($newSeq < $oldSeq) {
-                RouteStop::where('route_assignment_id', $asgmtId)
-                    ->whereBetween('stop_sequence', [$newSeq, $oldSeq - 1])
-                    ->increment('stop_sequence');
-            } elseif ($newSeq > $oldSeq) {
-                RouteStop::where('route_assignment_id', $asgmtId)
-                    ->whereBetween('stop_sequence', [$oldSeq + 1, $newSeq])
-                    ->decrement('stop_sequence');
+        if ($request->has('new_sequence')) {
+            if (!$this->canReorder($request)) {
+                return response()->json(['message' => 'Only the owner or an admin can change stop numbers.'], 403);
+            }
+            // Moving to another driver also changes the order's driver — that is assign-order's job.
+            if ($request->filled('route_assignment_id') && (int) $request->route_assignment_id !== (int) $stop->route_assignment_id) {
+                return response()->json(['message' => 'Use assign-order to move a stop to another driver.'], 422);
             }
 
-            $stop->update([
-                'stop_sequence'       => $newSeq,
-                'route_assignment_id' => $asgmtId,
-                'is_manually_placed'  => true,
-            ]);
+            $ids = RouteStop::where('route_assignment_id', $stop->route_assignment_id)
+                ->orderBy('stop_sequence')
+                ->pluck('id')
+                ->map(fn($id) => (int) $id)
+                ->reject(fn($id) => $id === (int) $stop->id)
+                ->values()
+                ->all();
+            $position = min((int) $request->new_sequence, count($ids) + 1) - 1;
+            array_splice($ids, $position, 0, [(int) $stop->id]);
+
+            $assignment = RouteAssignment::findOrFail($stop->route_assignment_id);
+            if ($error = $this->lockedStopError($assignment, $ids)) {
+                return response()->json(['message' => $error], 422);
+            }
+            $this->applyStopOrder($assignment, $ids);
         }
 
         if ($request->has('is_locked')) {
@@ -216,6 +223,95 @@ class RouteController extends Controller
         }
 
         return response()->json(['data' => $stop->fresh()]);
+    }
+
+    /**
+     * Set the full stop order of one driver (drag-and-drop in the live map's driver area).
+     * stop_ids must list every stop of the assignment exactly once, in the new order.
+     */
+    public function reorderStops(Request $request, Route $route, RouteAssignment $assignment)
+    {
+        $this->authorizeMerchant($request, $route->merchant_id);
+        abort_if((int) $assignment->route_id !== (int) $route->id, 404);
+
+        if (!$this->canReorder($request)) {
+            return response()->json(['message' => 'Only the owner or an admin can change stop numbers.'], 403);
+        }
+        if (!$assignment->driver_id) {
+            return response()->json(['message' => 'Stop numbers can only be changed after the orders are assigned to a driver.'], 422);
+        }
+
+        $data = $request->validate([
+            'stop_ids'   => 'required|array|min:1',
+            'stop_ids.*' => 'integer|distinct',
+        ]);
+
+        $ids     = array_map('intval', $data['stop_ids']);
+        $current = RouteStop::where('route_assignment_id', $assignment->id)->pluck('id')->all();
+
+        sort($current);
+        $sorted = $ids;
+        sort($sorted);
+        if ($sorted !== $current) {
+            return response()->json(['message' => 'The stop list has changed. Refresh and try again.'], 409);
+        }
+
+        if ($error = $this->lockedStopError($assignment, $ids)) {
+            return response()->json(['message' => $error], 422);
+        }
+
+        $this->applyStopOrder($assignment, $ids);
+
+        return response()->json(['data' => $this->loadFullRoute($route)]);
+    }
+
+    /** Owner and admin (dispatcher) change stop numbers; platform roles may too. */
+    private function canReorder(Request $request): bool
+    {
+        return in_array($request->user()->role, ['merchant_owner', 'dispatcher', 'super_admin', 'developer'], true);
+    }
+
+    /** A locked stop must keep its place in the list. */
+    private function lockedStopError(RouteAssignment $assignment, array $newIds): ?string
+    {
+        $stops = RouteStop::where('route_assignment_id', $assignment->id)
+            ->orderBy('stop_sequence')
+            ->get(['id', 'stop_sequence', 'is_locked'])
+            ->values();
+
+        foreach ($stops as $index => $stop) {
+            if ($stop->is_locked && ($newIds[$index] ?? null) !== (int) $stop->id) {
+                return "Stop #{$stop->stop_sequence} is locked. Unlock it before changing the order around it.";
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Renumber the stops 1..n in the given order and keep delivery_orders.route_sequence in step.
+     * route_stops has UNIQUE (route_assignment_id, stop_sequence), so every stop is first moved
+     * past the highest current number, then given its final number.
+     */
+    private function applyStopOrder(RouteAssignment $assignment, array $stopIds): void
+    {
+        DB::transaction(function () use ($assignment, $stopIds) {
+            $stops = RouteStop::where('route_assignment_id', $assignment->id)
+                ->lockForUpdate()
+                ->get(['id', 'order_id', 'stop_sequence'])
+                ->keyBy('id');
+
+            $offset = (int) $stops->max('stop_sequence') + count($stopIds) + 1;
+            RouteStop::where('route_assignment_id', $assignment->id)->increment('stop_sequence', $offset);
+
+            foreach ($stopIds as $index => $id) {
+                $stop  = $stops[$id];
+                $seq   = $index + 1;
+                $moved = (int) $stop->stop_sequence !== $seq;
+
+                RouteStop::where('id', $id)->update(['stop_sequence' => $seq] + ($moved ? ['is_manually_placed' => true] : []));
+                DeliveryOrder::withoutGlobalScopes()->where('id', $stop->order_id)->update(['route_sequence' => $seq]);
+            }
+        });
     }
 
     public function assignOrder(Request $request)
