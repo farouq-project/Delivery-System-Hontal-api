@@ -39,4 +39,10 @@ return [
         'maps_api_key' => env('GOOGLE_MAPS_API_KEY', ''),
     ],
 
+    // openrouteservice (HeiGIT) — road paths drawn on the live map
+    'heigit' => [
+        'key'            => env('HEIGIT_API_KEY', ''),
+        'directions_url' => env('HEIGIT_DIRECTIONS_URL', 'https://api.heigit.org/openrouteservice/v2/directions/driving-car'),
+    ],
+
 ];
