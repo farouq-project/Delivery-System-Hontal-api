@@ -54,7 +54,8 @@ class RoadPathService
             return null;
         }
 
-        $key    = 'road-path:' . sha1(json_encode($points));
+        // The URL holds the travel profile, so changing it fetches fresh paths
+        $key    = 'road-path:' . sha1(config('services.heigit.directions_url') . json_encode($points));
         $cached = Cache::get($key);
         if ($cached !== null) {
             return $cached ?: null;          // false = failed a moment ago

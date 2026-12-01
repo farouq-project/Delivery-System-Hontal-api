@@ -39,10 +39,12 @@ return [
         'maps_api_key' => env('GOOGLE_MAPS_API_KEY', ''),
     ],
 
-    // openrouteservice (HeiGIT) — road paths drawn on the live map
+    // openrouteservice (HeiGIT) — road paths drawn on the live map.
+    // cycling-regular, not driving-car: drivers ride motorbikes, and the car profile never enters
+    // the gated housing clusters (their streets are access=private / permit in OpenStreetMap).
     'heigit' => [
         'key'            => env('HEIGIT_API_KEY', ''),
-        'directions_url' => env('HEIGIT_DIRECTIONS_URL', 'https://api.heigit.org/openrouteservice/v2/directions/driving-car'),
+        'directions_url' => env('HEIGIT_DIRECTIONS_URL', 'https://api.heigit.org/openrouteservice/v2/directions/' . env('HEIGIT_PROFILE', 'cycling-regular')),
     ],
 
 ];

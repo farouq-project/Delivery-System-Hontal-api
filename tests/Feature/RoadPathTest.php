@@ -71,6 +71,21 @@ class RoadPathTest extends TestCase
         Http::assertSentCount(1);
     }
 
+    public function test_the_default_profile_is_cycling_and_changing_it_fetches_again(): void
+    {
+        $defaults = require base_path('config/services.php');
+        $this->assertStringEndsWith('/directions/cycling-regular', $defaults['heigit']['directions_url']);
+
+        Http::fake(['*' => Http::response(['routes' => [['geometry' => 'abc', 'summary' => ['distance' => 1, 'duration' => 1]]]])]);
+        $path = $this->points(3);
+
+        $this->roadPaths([$path])->assertOk();
+        config(['services.heigit.directions_url' => 'https://api.heigit.org/openrouteservice/v2/directions/foot-walking']);
+        $this->roadPaths([$path])->assertOk();
+
+        Http::assertSentCount(2);
+    }
+
     public function test_long_routes_are_split_into_pieces_that_share_a_point(): void
     {
         $this->fakeRoute();
