@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Events\StopCompleted;
+use App\Services\WhatsApp\ArrivalWatcher;
 use App\Http\Controllers\Controller;
 use App\Models\DeliveryOrder;
 use App\Models\Driver;
@@ -158,6 +159,13 @@ class DriverAppController extends Controller
             'battery_pct' => $request->battery_pct,
             'recorded_at' => now(),
         ]);
+
+        // WhatsApp "arriving soon" — only queues a check when the merchant has it switched on
+        try {
+            app(ArrivalWatcher::class)->queueCheckFor($driver);
+        } catch (\Throwable $e) {
+            report($e);
+        }
 
         return response()->json(['message' => 'ok']);
     }

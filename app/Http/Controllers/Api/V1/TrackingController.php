@@ -23,10 +23,15 @@ class TrackingController extends Controller
 
     public function show(string $token): JsonResponse
     {
-        $order = DeliveryOrder::withoutGlobalScope(MerchantScope::class)
+        // Random tracking token; the older ULID links work while tracking.allow_ulid_links is on
+        $find = fn (string $column) => DeliveryOrder::withoutGlobalScope(MerchantScope::class)
             ->with(['merchant', 'driver', 'depot'])
-            ->where('ulid', $token)
+            ->where($column, $token)
             ->first();
+        $order = $find('tracking_token');
+        if (!$order && config('tracking.allow_ulid_links')) {
+            $order = $find('ulid');
+        }
 
         if (! $order) {
             return response()->json(['message' => 'Tracking information not found.'], 404);

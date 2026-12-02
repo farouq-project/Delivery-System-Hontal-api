@@ -6,6 +6,7 @@ use App\Models\Scopes\MerchantScope;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
+use Illuminate\Support\Str;
 
 class DeliveryOrder extends Model
 {
@@ -14,10 +15,24 @@ class DeliveryOrder extends Model
     protected static function booted(): void
     {
         static::addGlobalScope(new MerchantScope());
+        // Public tracking links use a random token, not the (near-sequential) ULID
+        static::creating(function (self $order) {
+            $order->tracking_token ??= Str::random(32);
+        });
+    }
+
+    /** The order's tracking token, created on first use for orders made before tokens existed. */
+    public function ensureTrackingToken(): string
+    {
+        if (!$this->tracking_token) {
+            $this->tracking_token = Str::random(32);
+            $this->saveQuietly();
+        }
+        return $this->tracking_token;
     }
 
     protected $fillable = [
-        'ulid', 'order_number', 'merchant_id', 'driver_id', 'customer_id',
+        'ulid', 'tracking_token', 'order_number', 'merchant_id', 'driver_id', 'customer_id',
         'customer_name', 'customer_phone',
         'product_name', 'product_notes', 'items', 'order_value',
         'delivery_address', 'delivery_latitude', 'delivery_longitude', 'delivery_notes',

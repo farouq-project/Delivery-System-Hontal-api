@@ -1,0 +1,129 @@
+<?php
+
+namespace App\Services\WhatsApp;
+
+use App\Jobs\SendWhatsAppMessage;
+use App\Models\DeliveryOrder;
+use App\Models\Merchant;
+use App\Models\Scopes\MerchantScope;
+use App\Models\TenantWaSetting;
+use App\Models\WaAccount;
+use App\Models\WaConversation;
+use App\Models\WaMessage;
+use App\Models\WaTemplate;
+use Illuminate\Database\UniqueConstraintViolationException;
+
+/**
+ * Order notifications on WhatsApp: decides whether one is due, writes it to wa_messages
+ * (one per order and event) and queues the send.
+ *
+ * Nothing is sent or logged unless the merchant has WhatsApp on, the event switched on,
+ * a connected number and a template for the event. Kirim (Hontal-delivered) orders are skipped.
+ */
+class OrderNotifier
+{
+    public function notify(DeliveryOrder $order, string $event, array $extra = []): ?WaMessage
+    {
+        if ($order->delivery_type === 'hontal_kirim') {
+            return null;
+        }
+        $merchantId = (int) $order->merchant_id;
+
+        $settings = TenantWaSetting::forMerchant($merchantId);
+        if (!$settings->allows($event)) {
+            return null;
+        }
+        $account = WaAccount::activeFor($merchantId);
+        $template = WaTemplate::forEvent($merchantId, $event);
+        if (!$account || !$template) {
+            return null;
+        }
+
+        $message = $this->queue($order, $event, $account, $template, PhoneNumber::toWaId($order->customer_phone),
+            $this->variables($order, $settings, $extra), 'The order has no valid WhatsApp number.');
+
+        // A failed delivery also alerts the merchant's admin number (with the driver's own words)
+        if ($event === 'failed' && $message) {
+            $this->alertAdmin($order, $settings, $account);
+        }
+        return $message;
+    }
+
+    private function alertAdmin(DeliveryOrder $order, TenantWaSetting $settings, WaAccount $account): void
+    {
+        $template = WaTemplate::forEvent((int) $order->merchant_id, 'failed_admin');
+        $to = PhoneNumber::toWaId($settings->admin_wa_number);
+        if ($template && $to) {
+            $this->queue($order, 'failed_admin', $account, $template, $to, $this->variables($order, $settings, [], true), null);
+        }
+    }
+
+    /** Logs one message (unique per order + event) and queues it; null when it was already logged. */
+    private function queue(DeliveryOrder $order, string $event, WaAccount $account, WaTemplate $template, ?string $to, array $variables, ?string $noNumberError): ?WaMessage
+    {
+        $dedupe = "order:{$order->id}:{$event}";
+        if (WaMessage::withoutGlobalScope(MerchantScope::class)->where('dedupe_key', $dedupe)->exists()) {
+            return null;
+        }
+        $base = [
+            'merchant_id' => $order->merchant_id, 'wa_account_id' => $account->id, 'order_id' => $order->id,
+            'direction' => 'outbound', 'event' => $event, 'type' => 'template', 'template_name' => $template->name,
+            'dedupe_key' => $dedupe,
+        ];
+        if (!$to) {
+            return $noNumberError ? $this->record($base + ['status' => 'skipped', 'error_message' => $noNumberError]) : null;
+        }
+
+        ['payload' => $payload, 'body' => $body] = TemplateMessage::build($template, $variables, $to);
+        $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->firstOrCreate(
+            ['wa_account_id' => $account->id, 'wa_id' => $to],
+            ['merchant_id' => $order->merchant_id, 'customer_id' => $event === 'failed_admin' ? null : $order->customer_id],
+        );
+        $message = $this->record($base + [
+            'wa_conversation_id' => $conversation->id, 'wa_id' => $to, 'body' => $body, 'payload' => $payload, 'status' => 'queued',
+        ]);
+        if ($message) {
+            SendWhatsAppMessage::dispatch($message->id);
+        }
+        return $message;
+    }
+
+    /**
+     * Values a template can use. failure_reason is always the customer-friendly text; the
+     * driver's own words (failure_detail) and contact details exist only for the admin alert.
+     */
+    public function variables(DeliveryOrder $order, TenantWaSetting $settings, array $extra = [], bool $forAdmin = false): array
+    {
+        $token = $order->ensureTrackingToken();
+        $values = [
+            'customer_name'  => $order->customer_name,
+            'order_number'   => $order->order_number,
+            'merchant_name'  => Merchant::withoutGlobalScopes()->whereKey($order->merchant_id)->value('company_name'),
+            'driver_name'    => $order->driver_id ? $order->driver()->withoutGlobalScopes()->value('driver_name') : null,
+            'tracking_token' => $token,
+            'tracking_url'   => config('whatsapp.tracking_base_url') . '/track/' . $token,
+            'eta_minutes'    => (string) ($extra['eta_minutes'] ?? $settings->eta_minutes),
+            'failure_reason' => FailureReasons::customerText($order->failure_reason, $settings->failure_messages),
+            'products'       => $order->product_name,
+            'order_value'    => 'Rp ' . number_format((float) $order->order_value, 0, ',', '.'),
+        ];
+        if ($forAdmin) {
+            $values += [
+                'failure_detail'   => $order->failure_reason,
+                'customer_phone'   => $order->customer_phone,
+                'delivery_address' => $order->delivery_address,
+            ];
+        }
+        return $values;
+    }
+
+    /** Writes the log row; null when another process already logged this order + event. */
+    private function record(array $attributes): ?WaMessage
+    {
+        try {
+            return WaMessage::create($attributes);
+        } catch (UniqueConstraintViolationException) {
+            return null;
+        }
+    }
+}

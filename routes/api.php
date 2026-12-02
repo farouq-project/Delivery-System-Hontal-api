@@ -15,6 +15,8 @@ use App\Http\Controllers\Api\V1\DriverController;
 use App\Http\Controllers\Api\V1\OrderController;
 use App\Http\Controllers\Api\V1\ReportController;
 use App\Http\Controllers\Api\V1\CrmController;
+use App\Http\Controllers\Api\V1\WhatsAppSettingsController;
+use App\Http\Controllers\Api\Webhooks\WhatsAppWebhookController;
 use App\Http\Controllers\Api\V1\RoadPathController;
 use App\Http\Controllers\Api\V1\RouteController;
 use App\Http\Controllers\Api\V1\SettingsController;
@@ -42,6 +44,12 @@ use App\Http\Controllers\Api\V1\Inventory\ProductController as InventoryProductC
 use App\Http\Controllers\Api\V1\Inventory\StockController;
 use App\Http\Controllers\Api\V1\Pos\PosController;
 use Illuminate\Support\Facades\Route;
+
+// ─── WEBHOOKS (no auth; verified by signature) ────────────────────────────────
+Route::prefix('webhooks')->middleware('throttle:600,1')->group(function () {
+    Route::get('whatsapp',  [WhatsAppWebhookController::class, 'verify']);
+    Route::post('whatsapp', [WhatsAppWebhookController::class, 'receive']);
+});
 
 // ─── PUBLIC ROUTES (no auth) ──────────────────────────────────────────────────
 Route::prefix('public')->group(function () {
@@ -129,6 +137,7 @@ Route::prefix('v1')->group(function () {
         Route::post('orders/bulk-unassign',        [OrderController::class, 'bulkUnassign']);
         Route::post('orders/bulk-update-cashier',  [OrderController::class, 'bulkUpdateCashier']);
         Route::post('orders/bulk-status',          [OrderController::class, 'bulkUpdateStatus']);
+        Route::get('orders/{order}/whatsapp-messages', [WhatsAppSettingsController::class, 'orderMessages']);
         Route::post('orders/{order}/assign',  [OrderController::class, 'assign']);
         Route::post('orders/{order}/unassign', [OrderController::class, 'unassign']);
         Route::post('orders/{order}/status',  [OrderController::class, 'updateStatus']);
@@ -274,6 +283,21 @@ Route::prefix('v1')->group(function () {
                     ->middleware('block_viewing_writes');
             });
         });
+
+    // ─── WHATSAPP NOTIFICATIONS (owner) — everything off until the merchant switches it on ───
+    Route::middleware(['auth:sanctum', 'role:super_admin,developer,merchant_owner'])->prefix('whatsapp')->group(function () {
+        Route::get('settings',              [WhatsAppSettingsController::class, 'show']);
+        Route::put('settings',              [WhatsAppSettingsController::class, 'updateSettings']);
+        Route::post('account',              [WhatsAppSettingsController::class, 'connect']);
+        Route::post('account/refresh',      [WhatsAppSettingsController::class, 'refresh']);
+        Route::delete('account',            [WhatsAppSettingsController::class, 'disconnect']);
+        Route::post('test',                 [WhatsAppSettingsController::class, 'test']);
+        Route::get('templates',             [WhatsAppSettingsController::class, 'templates']);
+        Route::post('templates',            [WhatsAppSettingsController::class, 'storeTemplate']);
+        Route::post('templates/sync',       [WhatsAppSettingsController::class, 'syncTemplates']);
+        Route::put('templates/{template}',  [WhatsAppSettingsController::class, 'updateTemplate']);
+        Route::delete('templates/{template}', [WhatsAppSettingsController::class, 'destroyTemplate']);
+    });
 
     // ─── USER MANAGEMENT (developer / super_admin / merchant_owner) ───
     Route::middleware(['auth:sanctum', 'role:super_admin,developer,merchant_owner'])->group(function () {

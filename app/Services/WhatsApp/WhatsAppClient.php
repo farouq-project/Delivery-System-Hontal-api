@@ -1,0 +1,109 @@
+<?php
+
+namespace App\Services\WhatsApp;
+
+use App\Models\WaAccount;
+use Illuminate\Http\Client\ConnectionException;
+use Illuminate\Http\Client\PendingRequest;
+use Illuminate\Support\Facades\Http;
+
+/**
+ * WhatsApp Business Platform — Cloud API (graph.facebook.com). Official API only.
+ */
+class WhatsAppClient
+{
+    /** Template message body for /{phone-number-id}/messages */
+    public static function templatePayload(string $to, string $name, string $language, array $components = []): array
+    {
+        $template = ['name' => $name, 'language' => ['code' => $language]];
+        if ($components) {
+            $template['components'] = $components;
+        }
+        return ['messaging_product' => 'whatsapp', 'recipient_type' => 'individual', 'to' => $to, 'type' => 'template', 'template' => $template];
+    }
+
+    /** Free-form text — only inside the 24-hour customer service window */
+    public static function textPayload(string $to, string $body, bool $previewUrl = false): array
+    {
+        return ['messaging_product' => 'whatsapp', 'recipient_type' => 'individual', 'to' => $to, 'type' => 'text',
+                'text' => ['preview_url' => $previewUrl, 'body' => $body]];
+    }
+
+    public function sendTemplate(WaAccount $account, string $to, string $name, string $language, array $components = []): array
+    {
+        return $this->send($account, self::templatePayload($to, $name, $language, $components));
+    }
+
+    public function sendText(WaAccount $account, string $to, string $body, bool $previewUrl = false): array
+    {
+        return $this->send($account, self::textPayload($to, $body, $previewUrl));
+    }
+
+    /**
+     * Sends a prepared message body. Returns ['wamid' => …, 'wa_id' => …].
+     *
+     * @throws WhatsAppApiException
+     */
+    public function send(WaAccount $account, array $payload): array
+    {
+        $json = $this->call(fn (PendingRequest $http) => $http->post($this->url($account->phone_number_id . '/messages'), $payload), $account);
+
+        $wamid = $json['messages'][0]['id'] ?? null;
+        if (!$wamid) {
+            throw new WhatsAppApiException('WhatsApp did not return a message id.', null, 200, false);
+        }
+        return ['wamid' => $wamid, 'wa_id' => $json['contacts'][0]['wa_id'] ?? null];
+    }
+
+    /** Checks the number and token: display number, verified name, quality rating */
+    public function phoneNumber(WaAccount $account): array
+    {
+        return $this->call(fn (PendingRequest $http) => $http->get($this->url($account->phone_number_id), [
+            'fields' => 'display_phone_number,verified_name,quality_rating',
+        ]), $account);
+    }
+
+    /** Message templates of the WhatsApp Business account (first 5 pages of 100) */
+    public function templates(WaAccount $account): array
+    {
+        if (!$account->waba_id) {
+            throw new WhatsAppApiException('Add the WhatsApp Business Account ID to sync templates.');
+        }
+        $all = [];
+        $after = null;
+        for ($page = 0; $page < 5; $page++) {
+            $json = $this->call(fn (PendingRequest $http) => $http->get($this->url($account->waba_id . '/message_templates'), array_filter([
+                'fields' => 'id,name,language,status,category,components',
+                'limit'  => 100,
+                'after'  => $after,
+            ])), $account);
+            array_push($all, ...($json['data'] ?? []));
+            $after = $json['paging']['cursors']['after'] ?? null;
+            if (!$after || empty($json['paging']['next'])) {
+                break;
+            }
+        }
+        return $all;
+    }
+
+    private function url(string $path): string
+    {
+        return rtrim(config('whatsapp.graph_url'), '/') . '/' . config('whatsapp.graph_version') . '/' . $path;
+    }
+
+    private function call(callable $request, WaAccount $account): array
+    {
+        if (!$account->access_token) {
+            throw new WhatsAppApiException('No access token for this WhatsApp number.');
+        }
+        try {
+            $response = $request(Http::withToken($account->access_token)->acceptJson()->timeout(config('whatsapp.timeout', 15)));
+        } catch (ConnectionException $e) {
+            throw new WhatsAppApiException('Could not reach WhatsApp: ' . $e->getMessage(), null, 0, true);
+        }
+        if ($response->failed()) {
+            throw WhatsAppApiException::fromResponse($response->status(), $response->json());
+        }
+        return $response->json() ?? [];
+    }
+}

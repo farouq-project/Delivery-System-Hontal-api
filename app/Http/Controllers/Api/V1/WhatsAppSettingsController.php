@@ -1,0 +1,325 @@
+<?php
+
+namespace App\Http\Controllers\Api\V1;
+
+use App\Http\Controllers\Controller;
+use App\Models\DeliveryOrder;
+use App\Models\Scopes\MerchantScope;
+use App\Models\TenantWaSetting;
+use App\Models\WaAccount;
+use App\Models\WaMessage;
+use App\Models\WaTemplate;
+use App\Services\WhatsApp\FailureReasons;
+use App\Services\WhatsApp\PhoneNumber;
+use App\Services\WhatsApp\TemplateMessage;
+use App\Services\WhatsApp\WhatsAppApiException;
+use App\Services\WhatsApp\WhatsAppClient;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Validation\Rule;
+
+/**
+ * WhatsApp settings for a merchant: switches, the connected number, templates, test send,
+ * and the message log of an order.
+ */
+class WhatsAppSettingsController extends Controller
+{
+    public function __construct(private readonly WhatsAppClient $client) {}
+
+    // ── Overview ────────────────────────────────────────────────────────────────────────
+
+    public function show(Request $request): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        return response()->json(['data' => $this->overview($merchantId)]);
+    }
+
+    public function updateSettings(Request $request): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        $data = $request->validate([
+            'enabled'          => 'sometimes|boolean',
+            'notify_assigned'  => 'sometimes|boolean',
+            'notify_arriving'  => 'sometimes|boolean',
+            'notify_delivered' => 'sometimes|boolean',
+            'notify_failed'    => 'sometimes|boolean',
+            'eta_minutes'      => 'sometimes|integer|min:1|max:60',
+            'avg_speed_kmh'    => 'sometimes|integer|min:5|max:80',
+            'admin_wa_number'  => 'sometimes|nullable|string|max:32',
+            'failure_messages'   => 'sometimes|nullable|array',
+            'failure_messages.*' => 'nullable|string|max:200',
+        ]);
+        if (!empty($data['admin_wa_number']) && !PhoneNumber::toWaId($data['admin_wa_number'])) {
+            return response()->json(['message' => 'Not a valid WhatsApp number.', 'errors' => ['admin_wa_number' => ['Not a valid WhatsApp number.']]], 422);
+        }
+        if (isset($data['failure_messages'])) {
+            $unknown = array_diff(array_keys($data['failure_messages']), array_keys(FailureReasons::DEFAULTS));
+            if ($unknown) {
+                return response()->json(['message' => 'Unknown failure reason.', 'errors' => ['failure_messages' => ['Unknown: ' . implode(', ', $unknown)]]], 422);
+            }
+            $data['failure_messages'] = array_filter($data['failure_messages'], fn ($v) => is_string($v) && trim($v) !== '') ?: null;
+        }
+
+        $settings = TenantWaSetting::forMerchant($merchantId);
+        $settings->fill($data)->save();
+        Cache::forget("wa:arriving:{$merchantId}");
+
+        return response()->json(['data' => $this->overview($merchantId)]);
+    }
+
+    // ── Number ──────────────────────────────────────────────────────────────────────────
+
+    public function connect(Request $request): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        $account = $this->account($merchantId);
+
+        $data = $request->validate([
+            'phone_number_id' => ['required', 'regex:/^\d{5,30}$/'],
+            'waba_id'         => ['nullable', 'regex:/^\d{5,30}$/'],
+            'access_token'    => [$account ? 'nullable' : 'required', 'string', 'max:2000'],
+            'app_secret'      => ['nullable', 'string', 'max:200'],
+        ]);
+
+        $takenElsewhere = WaAccount::withoutGlobalScope(MerchantScope::class)
+            ->where('phone_number_id', $data['phone_number_id'])
+            ->where('merchant_id', '<>', $merchantId)
+            ->exists();
+        if ($takenElsewhere) {
+            return response()->json(['message' => 'This WhatsApp number is already connected to another business.', 'errors' => ['phone_number_id' => ['Already connected elsewhere.']]], 422);
+        }
+
+        $account ??= new WaAccount(['merchant_id' => $merchantId, 'connection_type' => 'manual']);
+        $account->phone_number_id = $data['phone_number_id'];
+        $account->waba_id = $data['waba_id'] ?? null;
+        if (!empty($data['access_token'])) {
+            $account->access_token = trim($data['access_token']);
+        }
+        if (array_key_exists('app_secret', $data) && $data['app_secret'] !== null) {
+            $account->app_secret = trim($data['app_secret']) ?: null;
+        }
+        $account->save();
+
+        $this->checkConnection($account);
+        return response()->json(['data' => $this->overview($merchantId)], $account->status === 'active' ? 200 : 422);
+    }
+
+    public function refresh(Request $request): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        $account = $this->account($merchantId);
+        abort_unless($account, 404, 'No WhatsApp number connected.');
+        $this->checkConnection($account);
+        return response()->json(['data' => $this->overview($merchantId)], $account->status === 'active' ? 200 : 422);
+    }
+
+    public function disconnect(Request $request): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        $account = $this->account($merchantId);
+        if ($account) {
+            $account->update(['status' => 'disconnected', 'access_token' => null, 'last_error' => null]);
+        }
+        return response()->json(['data' => $this->overview($merchantId)]);
+    }
+
+    /** Sends a template now (not queued) to check the setup. Without a template: Meta's hello_world. */
+    public function test(Request $request): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        $data = $request->validate([
+            'to'          => 'required|string|max:30',
+            'template_id' => 'nullable|integer',
+        ]);
+        $account = WaAccount::activeFor($merchantId);
+        abort_unless($account, 422, 'Connect a WhatsApp number first.');
+        $to = PhoneNumber::toWaId($data['to']);
+        abort_unless($to, 422, 'Not a valid WhatsApp number.');
+
+        if (!empty($data['template_id'])) {
+            $template = WaTemplate::where('merchant_id', $merchantId)->findOrFail($data['template_id']);
+            ['payload' => $payload, 'body' => $body] = TemplateMessage::build($template, $this->sampleVariables($request), $to);
+            $name = $template->name;
+        } else {
+            $payload = WhatsAppClient::templatePayload($to, 'hello_world', 'en_US');
+            $body = 'hello_world';
+            $name = 'hello_world';
+        }
+
+        $message = WaMessage::create([
+            'merchant_id' => $merchantId, 'wa_account_id' => $account->id, 'direction' => 'outbound', 'event' => 'test',
+            'type' => 'template', 'template_name' => $name, 'wa_id' => $to, 'body' => $body, 'payload' => $payload,
+            'status' => 'queued', 'attempts' => 1,
+        ]);
+        try {
+            $result = $this->client->send($account, $payload);
+            $message->update(['wamid' => $result['wamid'], 'status' => 'sent', 'sent_at' => now()]);
+        } catch (WhatsAppApiException $e) {
+            $message->update(['status' => 'failed', 'failed_at' => now(), 'error_code' => $e->errorCode, 'error_message' => $e->getMessage()]);
+            return response()->json(['message' => $e->getMessage(), 'data' => $this->messageRow($message)], 422);
+        }
+        return response()->json(['data' => $this->messageRow($message)]);
+    }
+
+    // ── Templates ───────────────────────────────────────────────────────────────────────
+
+    public function templates(Request $request): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        return response()->json(['data' => WaTemplate::where('merchant_id', $merchantId)->orderBy('event')->orderBy('name')->get()]);
+    }
+
+    public function storeTemplate(Request $request): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        $data = $this->validateTemplate($request, $merchantId);
+        $template = WaTemplate::create($data + ['merchant_id' => $merchantId, 'wa_account_id' => $this->account($merchantId)?->id]);
+        return response()->json(['data' => $template], 201);
+    }
+
+    public function updateTemplate(Request $request, WaTemplate $template): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        abort_unless((int) $template->merchant_id === $merchantId, 404);
+        $template->update($this->validateTemplate($request, $merchantId, $template));
+        return response()->json(['data' => $template->fresh()]);
+    }
+
+    public function destroyTemplate(Request $request, WaTemplate $template): JsonResponse
+    {
+        abort_unless((int) $template->merchant_id === $this->merchantId($request), 404);
+        $template->delete();
+        return response()->json(null, 204);
+    }
+
+    /** Pulls the templates from Meta: adds new ones, refreshes text and approval status. Event mapping is kept. */
+    public function syncTemplates(Request $request): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        $account = WaAccount::activeFor($merchantId);
+        abort_unless($account, 422, 'Connect a WhatsApp number first.');
+
+        try {
+            $remote = $this->client->templates($account);
+        } catch (WhatsAppApiException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+
+        foreach ($remote as $t) {
+            if (empty($t['name']) || empty($t['language'])) {
+                continue;
+            }
+            $body = collect($t['components'] ?? [])->firstWhere('type', 'BODY')['text'] ?? null;
+            WaTemplate::updateOrCreate(
+                ['merchant_id' => $merchantId, 'name' => $t['name'], 'language' => $t['language']],
+                ['wa_account_id' => $account->id, 'category' => $t['category'] ?? null, 'body_text' => $body,
+                 'meta_template_id' => $t['id'] ?? null, 'meta_status' => $t['status'] ?? null],
+            );
+        }
+        return response()->json(['data' => WaTemplate::where('merchant_id', $merchantId)->orderBy('event')->orderBy('name')->get(), 'synced' => count($remote)]);
+    }
+
+    // ── Order log ───────────────────────────────────────────────────────────────────────
+
+    public function orderMessages(Request $request, DeliveryOrder $order): JsonResponse
+    {
+        abort_unless((int) $order->merchant_id === (int) $request->user()->merchant_id || $request->user()->isSuperAdmin(), 404);
+        $messages = WaMessage::withoutGlobalScope(MerchantScope::class)
+            ->where('merchant_id', $order->merchant_id)
+            ->where('order_id', $order->id)
+            ->orderBy('id')
+            ->get();
+        return response()->json(['data' => $messages->map(fn ($m) => $this->messageRow($m))]);
+    }
+
+    // ── Helpers ─────────────────────────────────────────────────────────────────────────
+
+    private function merchantId(Request $request): int
+    {
+        $id = $request->user()->merchant_id;
+        abort_unless($id, 422, 'This needs a merchant account.');
+        return (int) $id;
+    }
+
+    private function account(int $merchantId): ?WaAccount
+    {
+        return WaAccount::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->latest('id')->first();
+    }
+
+    private function checkConnection(WaAccount $account): void
+    {
+        try {
+            $info = $this->client->phoneNumber($account);
+            $account->update([
+                'display_phone_number' => $info['display_phone_number'] ?? $account->display_phone_number,
+                'verified_name' => $info['verified_name'] ?? $account->verified_name,
+                'status' => 'active', 'last_error' => null, 'connected_at' => $account->connected_at ?? now(),
+            ]);
+        } catch (WhatsAppApiException $e) {
+            $account->update(['status' => 'error', 'last_error' => $e->getMessage()]);
+        }
+    }
+
+    private function overview(int $merchantId): array
+    {
+        $settings = TenantWaSetting::forMerchant($merchantId);
+        $account  = $this->account($merchantId);
+        return [
+            'settings' => $settings->only(['enabled', 'notify_assigned', 'notify_arriving', 'notify_delivered', 'notify_failed', 'eta_minutes', 'avg_speed_kmh', 'failure_messages', 'admin_wa_number']),
+            'account'  => $account ? [
+                'id' => $account->id, 'connection_type' => $account->connection_type, 'phone_number_id' => $account->phone_number_id,
+                'waba_id' => $account->waba_id, 'display_phone_number' => $account->display_phone_number, 'verified_name' => $account->verified_name,
+                'status' => $account->status, 'last_error' => $account->last_error, 'has_access_token' => (bool) $account->access_token,
+                'has_app_secret' => (bool) $account->app_secret, 'connected_at' => $account->connected_at, 'last_webhook_at' => $account->last_webhook_at,
+            ] : null,
+            'webhook' => [
+                'url'                     => rtrim(config('app.url'), '/') . '/api/webhooks/whatsapp',
+                'verify_token'            => $account?->webhook_verify_token,
+                'platform_secret_present' => (bool) config('whatsapp.app_secret'),
+            ],
+            'events'          => WaTemplate::EVENTS,
+            'variables'       => WaTemplate::VARIABLES,
+            'admin_variables' => WaTemplate::ADMIN_VARIABLES,
+            'failure_reasons' => collect(FailureReasons::DEFAULTS)->map(fn ($text, $code) => [
+                'code' => $code, 'label' => FailureReasons::LABELS[$code], 'default' => $text,
+            ])->values(),
+            'tracking_base_url' => config('whatsapp.tracking_base_url'),
+        ];
+    }
+
+    private function validateTemplate(Request $request, int $merchantId, ?WaTemplate $template = null): array
+    {
+        // The driver's own words and contact details may only go to the admin, never to customers
+        $allowed = $request->input('event') === 'failed_admin'
+            ? array_merge(WaTemplate::VARIABLES, WaTemplate::ADMIN_VARIABLES)
+            : WaTemplate::VARIABLES;
+        return $request->validate([
+            'name' => ['required', 'string', 'max:512', Rule::unique('wa_templates')->where(fn ($q) => $q->where('merchant_id', $merchantId)->where('language', $request->input('language', 'id')))->ignore($template?->id)],
+            'language'             => 'required|string|max:15',
+            'category'             => 'nullable|string|max:20',
+            'event'                => ['nullable', Rule::in(WaTemplate::EVENTS)],
+            'body_text'            => 'nullable|string|max:1024',
+            'parameters'           => 'nullable|array|max:10',
+            'parameters.*'         => [Rule::in($allowed)],
+            'button_url_parameter' => ['nullable', Rule::in($allowed)],
+            'is_active'            => 'sometimes|boolean',
+        ]);
+    }
+
+    private function sampleVariables(Request $request): array
+    {
+        return [
+            'customer_name' => 'Pelanggan Contoh', 'order_number' => 'ORD-CONTOH-0001', 'merchant_name' => $request->user()->merchant?->company_name,
+            'driver_name' => 'Driver Contoh', 'tracking_token' => 'contoh', 'tracking_url' => config('whatsapp.tracking_base_url') . '/track/contoh',
+            'eta_minutes' => '5', 'failure_reason' => FailureReasons::DEFAULTS['address_not_found'], 'products' => 'Air Mineral Galon 19L x2', 'order_value' => 'Rp 44.000',
+            'failure_detail' => 'Address not found', 'customer_phone' => '0812-0000-0000', 'delivery_address' => 'Jl. Contoh No. 1',
+        ];
+    }
+
+    private function messageRow(WaMessage $m): array
+    {
+        return $m->only(['id', 'event', 'direction', 'type', 'template_name', 'wa_id', 'body', 'status', 'error_code', 'error_message',
+                         'attempts', 'sent_at', 'delivered_at', 'read_at', 'failed_at', 'created_at']);
+    }
+}

@@ -1,0 +1,85 @@
+<?php
+
+namespace App\Jobs;
+
+use App\Models\Scopes\MerchantScope;
+use App\Models\WaAccount;
+use App\Models\WaConversation;
+use App\Models\WaMessage;
+use App\Services\WhatsApp\WhatsAppApiException;
+use App\Services\WhatsApp\WhatsAppClient;
+use Illuminate\Bus\Queueable;
+use Illuminate\Contracts\Queue\ShouldQueue;
+use Illuminate\Foundation\Bus\Dispatchable;
+use Illuminate\Queue\InteractsWithQueue;
+use Illuminate\Queue\SerializesModels;
+use Throwable;
+
+/**
+ * Sends one queued wa_messages row. Rate limits and outages are retried with growing waits;
+ * errors a retry cannot fix fail the message at once. Always on the WhatsApp queue
+ * (config whatsapp.queue_connection), whatever the app's default connection is.
+ */
+class SendWhatsAppMessage implements ShouldQueue
+{
+    use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
+
+    public int $tries = 5;
+
+    public function __construct(public readonly int $messageId)
+    {
+        $this->onConnection(config('whatsapp.queue_connection'));
+        $this->onQueue(config('whatsapp.queue'));
+        $this->afterCommit();
+    }
+
+    /** Seconds before each retry */
+    public function backoff(): array
+    {
+        return [30, 120, 600, 1800];
+    }
+
+    public function handle(WhatsAppClient $client): void
+    {
+        $message = WaMessage::withoutGlobalScope(MerchantScope::class)->find($this->messageId);
+        if (!$message || $message->status !== 'queued') {
+            return; // already sent, failed or removed
+        }
+        $account = $message->wa_account_id ? WaAccount::withoutGlobalScope(MerchantScope::class)->find($message->wa_account_id) : null;
+        if (!$account || $account->status !== 'active') {
+            $this->markFailed($message, null, 'The WhatsApp number is not connected.');
+            return;
+        }
+
+        $message->increment('attempts');
+        try {
+            $result = $client->send($account, $message->payload ?? []);
+        } catch (WhatsAppApiException $e) {
+            if ($e->retryable) {
+                $message->update(['error_code' => $e->errorCode, 'error_message' => $e->getMessage()]);
+                throw $e; // retried after backoff(); failed() runs after the last attempt
+            }
+            $this->markFailed($message, $e->errorCode, $e->getMessage());
+            return;
+        }
+
+        $message->update(['wamid' => $result['wamid'], 'status' => 'sent', 'sent_at' => now(), 'error_code' => null, 'error_message' => null]);
+        if ($message->wa_conversation_id) {
+            WaConversation::withoutGlobalScope(MerchantScope::class)->whereKey($message->wa_conversation_id)
+                ->update(['last_outbound_at' => now(), 'last_message_at' => now()]);
+        }
+    }
+
+    public function failed(?Throwable $e): void
+    {
+        $message = WaMessage::withoutGlobalScope(MerchantScope::class)->find($this->messageId);
+        if ($message && $message->status === 'queued') {
+            $this->markFailed($message, $e instanceof WhatsAppApiException ? $e->errorCode : null, $e?->getMessage() ?? 'Sending failed.');
+        }
+    }
+
+    private function markFailed(WaMessage $message, ?string $code, string $error): void
+    {
+        $message->update(['status' => 'failed', 'failed_at' => now(), 'error_code' => $code, 'error_message' => mb_substr($error, 0, 1000)]);
+    }
+}

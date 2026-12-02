@@ -15,6 +15,7 @@ use App\Models\Customer;
 use App\Models\DeliveryOrder;
 use App\Observers\CustomerObserver;
 use App\Observers\DeliveryOrderObserver;
+use App\Observers\WhatsAppOrderObserver;
 use App\Services\FeatureManager;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\ServiceProvider;
@@ -40,5 +41,6 @@ class AppServiceProvider extends ServiceProvider
         // Phase 2A — model observers (additive, no controller changes required)
         Customer::observe(CustomerObserver::class);
         DeliveryOrder::observe(DeliveryOrderObserver::class);
+        DeliveryOrder::observe(WhatsAppOrderObserver::class); // WhatsApp notifications (off unless enabled per merchant)
     }
 }

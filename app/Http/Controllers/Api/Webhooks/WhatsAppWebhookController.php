@@ -1,0 +1,166 @@
+<?php
+
+namespace App\Http\Controllers\Api\Webhooks;
+
+use App\Http\Controllers\Controller;
+use App\Models\Customer;
+use App\Models\Scopes\MerchantScope;
+use App\Models\WaAccount;
+use App\Models\WaConversation;
+use App\Models\WaMessage;
+use App\Services\WhatsApp\PhoneNumber;
+use Carbon\Carbon;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Http\Request;
+use Illuminate\Http\Response;
+use Illuminate\Support\Facades\Log;
+
+/**
+ * WhatsApp Cloud API webhook (one URL for every merchant).
+ *
+ * GET  — Meta's verification handshake (platform verify token or the account's own).
+ * POST — message statuses and incoming messages. The merchant comes from
+ *        value.metadata.phone_number_id; the X-Hub-Signature-256 signature is checked with
+ *        that account's app secret, or the platform app secret when the account has none.
+ */
+class WhatsAppWebhookController extends Controller
+{
+    public function verify(Request $request): Response
+    {
+        // PHP turns "hub.mode" into "hub_mode"
+        $token = (string) $request->query('hub_verify_token', '');
+        if ($request->query('hub_mode') === 'subscribe' && $token !== '' && $this->knownVerifyToken($token)) {
+            return response((string) $request->query('hub_challenge', ''), 200)->header('Content-Type', 'text/plain');
+        }
+        return response('Forbidden', 403);
+    }
+
+    public function receive(Request $request): JsonResponse
+    {
+        $raw       = $request->getContent();
+        $signature = (string) $request->header('X-Hub-Signature-256', '');
+        $payload   = json_decode($raw, true);
+
+        if (!is_array($payload) || ($payload['object'] ?? null) !== 'whatsapp_business_account') {
+            return response()->json(['ok' => true]); // not ours — acknowledge so Meta stops retrying
+        }
+
+        $processed = 0;
+        $rejected  = 0;
+        foreach ($payload['entry'] ?? [] as $entry) {
+            foreach ($entry['changes'] ?? [] as $change) {
+                if (($change['field'] ?? null) !== 'messages') {
+                    continue;
+                }
+                $value   = $change['value'] ?? [];
+                $account = WaAccount::withoutGlobalScope(MerchantScope::class)
+                    ->where('phone_number_id', (string) ($value['metadata']['phone_number_id'] ?? ''))
+                    ->first();
+                if (!$account) {
+                    continue;
+                }
+                $secret = $account->signingSecret();
+                if (!$secret || !hash_equals('sha256=' . hash_hmac('sha256', $raw, $secret), $signature)) {
+                    $rejected++;
+                    Log::warning('[WA WEBHOOK] signature rejected', ['wa_account_id' => $account->id]);
+                    continue;
+                }
+                $this->statuses($account, $value['statuses'] ?? []);
+                $this->incoming($account, $value);
+                $account->forceFill(['last_webhook_at' => now()])->saveQuietly();
+                $processed++;
+            }
+        }
+
+        if ($rejected && !$processed) {
+            return response()->json(['message' => 'Invalid signature.'], 401);
+        }
+        return response()->json(['ok' => true]);
+    }
+
+    private function knownVerifyToken(string $token): bool
+    {
+        $platform = (string) config('whatsapp.verify_token');
+        if ($platform !== '' && hash_equals($platform, $token)) {
+            return true;
+        }
+        return WaAccount::withoutGlobalScope(MerchantScope::class)->where('webhook_verify_token', $token)->exists();
+    }
+
+    /** sent → delivered → read; a late or repeated webhook never moves a message backwards. */
+    private function statuses(WaAccount $account, array $statuses): void
+    {
+        foreach ($statuses as $s) {
+            $message = WaMessage::withoutGlobalScope(MerchantScope::class)
+                ->where('merchant_id', $account->merchant_id)
+                ->where('wamid', $s['id'] ?? '')
+                ->first();
+            if (!$message || $message->status === 'failed') {
+                continue;
+            }
+            $at = isset($s['timestamp']) ? Carbon::createFromTimestamp((int) $s['timestamp']) : now();
+            $status = $s['status'] ?? '';
+
+            if ($status === 'failed') {
+                $error = $s['errors'][0] ?? [];
+                $message->update([
+                    'status' => 'failed', 'failed_at' => $at,
+                    'error_code' => isset($error['code']) ? (string) $error['code'] : null,
+                    'error_message' => mb_substr(trim(($error['title'] ?? 'Failed') . ' ' . ($error['error_data']['details'] ?? '')), 0, 1000),
+                ]);
+                continue;
+            }
+            $rank = WaMessage::STATUS_RANK;
+            if (!isset($rank[$status]) || $rank[$status] <= ($rank[$message->status] ?? -1)) {
+                continue;
+            }
+            $update = ['status' => $status, "{$status}_at" => $at];
+            if ($status !== 'sent' && !$message->sent_at) {
+                $update['sent_at'] = $at;
+            }
+            if ($status === 'read' && !$message->delivered_at) {
+                $update['delivered_at'] = $at;
+            }
+            $message->update($update);
+        }
+    }
+
+    private function incoming(WaAccount $account, array $value): void
+    {
+        foreach ($value['messages'] ?? [] as $m) {
+            $waId = (string) ($m['from'] ?? '');
+            if ($waId === '' || WaMessage::withoutGlobalScope(MerchantScope::class)->where('wamid', $m['id'] ?? '')->exists()) {
+                continue; // Meta can deliver the same event twice
+            }
+            $at   = isset($m['timestamp']) ? Carbon::createFromTimestamp((int) $m['timestamp']) : now();
+            $name = collect($value['contacts'] ?? [])->firstWhere('wa_id', $waId)['profile']['name'] ?? null;
+
+            $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->firstOrCreate(
+                ['wa_account_id' => $account->id, 'wa_id' => $waId],
+                ['merchant_id' => $account->merchant_id, 'customer_id' => $this->customerId((int) $account->merchant_id, $waId)],
+            );
+
+            $type = (string) ($m['type'] ?? 'unknown');
+            WaMessage::create([
+                'merchant_id' => $account->merchant_id, 'wa_account_id' => $account->id, 'wa_conversation_id' => $conversation->id,
+                'direction' => 'inbound', 'type' => $type, 'wa_id' => $waId, 'wamid' => $m['id'] ?? null,
+                'body' => $m['text']['body'] ?? $m[$type]['caption'] ?? "[{$type}]",
+                'payload' => $m, 'status' => 'received',
+            ]);
+            $conversation->update([
+                'profile_name' => $name ?? $conversation->profile_name,
+                'last_inbound_at' => $at, 'last_message_at' => $at, 'unread_count' => $conversation->unread_count + 1,
+            ]);
+        }
+    }
+
+    /** The merchant's customer with this WhatsApp number, if any */
+    private function customerId(int $merchantId, string $waId): ?int
+    {
+        $candidates = Customer::withoutGlobalScope(MerchantScope::class)
+            ->where('merchant_id', $merchantId)
+            ->where('phone', 'like', '%' . substr($waId, -4))
+            ->get(['id', 'phone']);
+        return $candidates->first(fn ($c) => PhoneNumber::toWaId($c->phone) === $waId)?->id;
+    }
+}
