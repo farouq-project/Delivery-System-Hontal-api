@@ -10,7 +10,9 @@ use App\Models\WaMessage;
 use App\Services\WhatsApp\TrackingAutoReply;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request;
+use App\Services\WhatsApp\PhoneNumber;
 use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Tests\TestCase;
 
 class WhatsAppAutoReplyTest extends TestCase
@@ -31,12 +33,12 @@ class WhatsAppAutoReplyTest extends TestCase
     }
 
     /** A signed webhook with one text message from the customer */
-    private function ask(string $text, string $from = self::CUSTOMER, string $phoneNumberId = '1111', ?int $timestamp = null)
+    private function ask(string $text, string $from = self::CUSTOMER, string $phoneNumberId = '1111', ?int $timestamp = null, ?string $name = 'Sari')
     {
         $payload = ['object' => 'whatsapp_business_account', 'entry' => [['id' => '9999', 'changes' => [[
             'field' => 'messages', 'value' => [
                 'messaging_product' => 'whatsapp', 'metadata' => ['phone_number_id' => $phoneNumberId],
-                'contacts' => [['wa_id' => $from, 'profile' => ['name' => 'Sari']]],
+                'contacts' => $name === null ? [] : [['wa_id' => $from, 'profile' => ['name' => $name]]],
                 'messages' => [['from' => $from, 'id' => 'wamid.IN' . uniqid(), 'timestamp' => (string) ($timestamp ?? now()->timestamp),
                                 'type' => 'text', 'text' => ['body' => $text]]],
             ],
@@ -151,12 +153,21 @@ class WhatsAppAutoReplyTest extends TestCase
         Http::assertNothingSent();
     }
 
+    private function alertParams(): array
+    {
+        $alert = $this->outbound('inquiry_admin')->sole();
+        $this->assertSame('6281399990000', $alert->wa_id);
+        return collect($alert->payload['template']['components'][0]['parameters'])->pluck('text')->all();
+    }
+
     public function test_no_order_on_the_way_flags_the_chat_and_alerts_the_admin_once(): void
     {
         [$merchant] = $this->shop();
+        $this->questionTemplate($merchant);
         $this->adminTemplate($merchant);
         $this->orderFor($merchant, ['status' => 'delivered']);
         $this->fakeGraphOk();
+        Log::spy();
 
         $this->ask('Pesanan saya sampai mana ya kak?');
         $this->ask('kak posisi kurir dimana?');
@@ -166,14 +177,79 @@ class WhatsAppAutoReplyTest extends TestCase
         $this->assertTrue($chat->needs_attention);
         $this->assertSame('no_active_order', $chat->attention_reason);
 
-        $alert = $this->outbound('inquiry_admin')->sole(); // the second question within 10 minutes adds no alert
-        $this->assertSame('6281399990000', $alert->wa_id);
-        $params = collect($alert->payload['template']['components'][0]['parameters'])->pluck('text')->all();
+        // hontal_pertanyaan_admin: "Pelanggan: {{1}}. Pesan: {{2}}." — the second question within 10 minutes adds no alert
+        $this->assertSame('hontal_pertanyaan_admin', $this->outbound('inquiry_admin')->sole()->template_name);
+        $this->assertSame(['Sari (0812-0000-1234)', 'Pesanan saya sampai mana ya kak?'], $this->alertParams());
+        Http::assertSentCount(1);
+        Log::shouldNotHaveReceived('warning');
+    }
+
+    public function test_without_a_question_template_the_failed_delivery_admin_template_is_used(): void
+    {
+        [$merchant] = $this->shop();
+        $this->adminTemplate($merchant);
+        $this->fakeGraphOk();
+        Log::spy();
+
+        $this->ask('Pesanan saya sampai mana ya kak?');
+
+        $this->assertSame('hontal_kendala_admin', $this->outbound('inquiry_admin')->sole()->template_name);
+        $params = $this->alertParams();
         $this->assertSame('-', $params[0]);
         $this->assertStringContainsString('tidak ada pesanan yang sedang diantar', $params[2]);
         $this->assertStringContainsString('Pesanan saya sampai mana ya kak?', $params[2]);
-        $this->assertSame('+' . self::CUSTOMER, $params[3]);
-        Http::assertSentCount(1);
+        $this->assertSame('0812-0000-1234', $params[3]);
+        Log::shouldHaveReceived('warning')->once()
+            ->withArgs(fn ($message, $context) => str_contains($message, 'no template for customer question alerts')
+                && $context['merchant_id'] === $merchant->id);
+    }
+
+    public function test_the_question_alert_uses_the_customer_record_or_just_the_phone(): void
+    {
+        [$merchant] = $this->shop();
+        $this->questionTemplate($merchant);
+        \App\Models\Customer::factory()->create(['merchant_id' => $merchant->id, 'customer_name' => 'Ibu Sari Wulandari', 'phone' => '0812-0000-1234']);
+        $this->fakeGraphOk();
+
+        $this->ask('sampai mana?', name: 'sari 🌸');
+        $this->ask('posisi kurir dimana kak?', from: '6285700001111', name: null);
+
+        $alerts = $this->outbound('inquiry_admin')->map(fn ($m) => $m->payload['template']['components'][0]['parameters'][0]['text'])->all();
+        $this->assertSame(['Ibu Sari Wulandari (0812-0000-1234)', '0857-0000-1111'], $alerts);
+    }
+
+    public function test_long_questions_are_trimmed_in_the_alert(): void
+    {
+        [$merchant] = $this->shop();
+        $this->questionTemplate($merchant);
+        $this->fakeGraphOk();
+
+        $this->ask("Kak sampai mana ya?\n\n" . str_repeat('tolong dicek ya kak ', 40));
+
+        $question = $this->alertParams()[1];
+        $this->assertLessThanOrEqual(303, mb_strlen($question));
+        $this->assertStringStartsWith('Kak sampai mana ya? tolong', $question); // new lines are not allowed in template values
+        $this->assertStringEndsWith('...', $question);
+    }
+
+    public function test_only_admin_alerts_may_use_the_customers_question(): void
+    {
+        [, $owner] = $this->merchantWithWhatsApp();
+        $create = fn (string $name, string $event) => $this->actingAs($owner)->postJson('/api/v1/whatsapp/templates', [
+            'name' => $name, 'language' => 'id', 'event' => $event, 'parameters' => ['customer_contact', 'customer_question'],
+        ]);
+
+        $create('leaky_customer', 'arriving')->assertStatus(422)->assertJsonValidationErrors(['parameters.0', 'parameters.1']);
+        $create('leaky_failure_alert', 'failed_admin')->assertStatus(422);
+        $create('hontal_pertanyaan_admin', 'inquiry_admin')->assertCreated();
+    }
+
+    public function test_phone_numbers_are_shown_the_way_people_write_them(): void
+    {
+        $this->assertSame('0812-0000-1234', PhoneNumber::display('6281200001234'));
+        $this->assertSame('0812-3456-789', PhoneNumber::display('628123456789'));
+        $this->assertSame('0812-3456-78901', PhoneNumber::display('6281234567890' . '1'));
+        $this->assertSame('+6591234567', PhoneNumber::display('6591234567'));
     }
 
     public function test_several_orders_on_the_way_are_not_answered(): void

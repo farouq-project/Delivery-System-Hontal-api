@@ -3,6 +3,7 @@
 namespace App\Services\WhatsApp;
 
 use App\Jobs\SendWhatsAppMessage;
+use App\Models\Customer;
 use App\Models\DeliveryOrder;
 use App\Models\MerchantSetting;
 use App\Models\Scopes\MerchantScope;
@@ -14,6 +15,7 @@ use App\Models\WaTemplate;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 
 /**
@@ -23,7 +25,8 @@ use Illuminate\Support\Str;
  * of the merchant's keywords, it is under 24 hours old (WhatsApp allows free-form text only
  * then) and the sender has exactly one of the merchant's orders on the way. At most one reply
  * per order per cooldown. With no order or several on the way nothing is replied: the chat is
- * flagged for the merchant and the admin number gets the admin alert, at most once per cooldown.
+ * flagged for the merchant and the admin number gets the question alert (hontal_pertanyaan_admin),
+ * at most once per cooldown.
  */
 class TrackingAutoReply
 {
@@ -120,14 +123,32 @@ class TrackingAutoReply
         }
     }
 
-    /** Uses the admin alert template: the note goes where the driver's failure text normally goes. */
+    /**
+     * The question alert template. Without one, the failed-delivery admin template is used, with
+     * the note where the driver's failure text normally goes.
+     */
     private function alertAdmin(WaAccount $account, WaConversation $conversation, TenantWaSetting $settings, WaMessage $inbound, Collection $orders, string $reason): void
     {
-        $template = WaTemplate::forEvent((int) $account->merchant_id, 'failed_admin');
         $to = PhoneNumber::toWaId($settings->admin_wa_number);
-        if (!$template || !$to) {
+        if (!$to) {
             return;
         }
+        $merchantId = (int) $account->merchant_id;
+        $template = WaTemplate::forEvent($merchantId, 'inquiry_admin');
+        if (!$template) {
+            $template = WaTemplate::forEvent($merchantId, 'failed_admin');
+            if (!$template) {
+                return;
+            }
+            Log::warning('[WA] no template for customer question alerts; using the failed-delivery admin template', [
+                'merchant_id' => $merchantId, 'template' => $template->name,
+            ]);
+        }
+
+        $name = ($conversation->customer_id
+            ? Customer::withoutGlobalScope(MerchantScope::class)->whereKey($conversation->customer_id)->value('customer_name')
+            : null) ?: $conversation->profile_name;
+        $phone = PhoneNumber::display($conversation->wa_id);
 
         $situation = match ($reason) {
             'no_active_order'       => 'tidak ada pesanan yang sedang diantar untuk nomor ini',
@@ -139,8 +160,11 @@ class TrackingAutoReply
             'driver_name'    => $orders->map(fn ($o) => $o->driver()->withoutGlobalScopes()->value('driver_name'))->filter()->unique()->implode(', ') ?: '-',
             'failure_detail' => 'Pertanyaan pelanggan belum dibalas otomatis (' . $situation . '): "'
                 . Str::limit((string) $inbound->body, 120) . '". Mohon dibalas manual.',
-            'customer_phone' => '+' . $conversation->wa_id,
-            'customer_name'  => $conversation->profile_name ?? '-',
+            'customer_phone' => $phone,
+            'customer_name'  => $name ?: '-',
+            // hontal_pertanyaan_admin: "Pelanggan: {{1}}. Pesan: {{2}}."
+            'customer_contact'  => $name ? "{$name} ({$phone})" : $phone,
+            'customer_question' => Str::limit(trim((string) $inbound->body), 300),
         ];
 
         ['payload' => $payload, 'body' => $body] = TemplateMessage::build($template, $variables, $to);

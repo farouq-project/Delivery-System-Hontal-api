@@ -7,8 +7,8 @@ use Illuminate\Database\Eloquent\Model;
 
 class WaTemplate extends Model
 {
-    /** Customer notifications plus the admin's failure alert */
-    public const EVENTS = ['assigned', 'arriving', 'delivered', 'failed', 'failed_admin'];
+    /** Customer notifications, the admin's failure alert, and the admin alert for customer questions */
+    public const EVENTS = ['assigned', 'arriving', 'delivered', 'failed', 'failed_admin', 'inquiry_admin'];
 
     /** Variables a customer template may use. failure_reason is the customer-friendly text, never the driver's own words. */
     public const VARIABLES = [
@@ -19,6 +19,9 @@ class WaTemplate extends Model
     /** Extra variables only the admin alert (failed_admin) may use */
     public const ADMIN_VARIABLES = ['failure_detail', 'customer_phone', 'delivery_address'];
 
+    /** Extra variables only the admin's question alert (inquiry_admin) may use */
+    public const INQUIRY_VARIABLES = ['customer_contact', 'customer_question'];
+
     /** Hontal's standard templates: a sync from Meta maps them to their event and {{n}} values */
     public const PRESETS = [
         'hontal_pesanan_dikirim'    => ['assigned', ['customer_name', 'order_number', 'eta_minutes']],
@@ -26,7 +29,18 @@ class WaTemplate extends Model
         'hontal_pesanan_diterima'   => ['delivered', ['order_number', 'merchant_name']],
         'hontal_pengiriman_kendala' => ['failed', ['order_number', 'failure_reason']],
         'hontal_kendala_admin'      => ['failed_admin', ['order_number', 'driver_name', 'failure_detail', 'customer_phone']],
+        'hontal_pertanyaan_admin'   => ['inquiry_admin', ['customer_contact', 'customer_question']],
     ];
+
+    /** Customer templates never see the driver's words, contact details or customers' questions. */
+    public static function allowedVariables(?string $event): array
+    {
+        return match ($event) {
+            'failed_admin'  => array_merge(self::VARIABLES, self::ADMIN_VARIABLES),
+            'inquiry_admin' => array_merge(self::VARIABLES, self::ADMIN_VARIABLES, self::INQUIRY_VARIABLES),
+            default         => self::VARIABLES,
+        };
+    }
 
     protected static function booted(): void
     {

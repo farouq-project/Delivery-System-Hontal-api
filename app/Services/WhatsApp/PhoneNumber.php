@@ -24,4 +24,14 @@ final class PhoneNumber
         $length = strlen($digits);
         return $length >= 10 && $length <= 15 ? $digits : null;
     }
+
+    /** How people write the number: 6281200001234 → 0812-0000-1234; other countries keep +country code. */
+    public static function display(string $waId): string
+    {
+        if (!str_starts_with($waId, '62')) {
+            return '+' . $waId;
+        }
+        $local = '0' . substr($waId, 2);
+        return implode('-', array_filter([substr($local, 0, 4), substr($local, 4, 4), substr($local, 8)], 'strlen'));
+    }
 }

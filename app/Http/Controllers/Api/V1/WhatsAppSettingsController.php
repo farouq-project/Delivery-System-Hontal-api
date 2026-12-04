@@ -353,6 +353,7 @@ class WhatsAppSettingsController extends Controller
             'events'          => WaTemplate::EVENTS,
             'variables'       => WaTemplate::VARIABLES,
             'admin_variables' => WaTemplate::ADMIN_VARIABLES,
+            'inquiry_variables' => WaTemplate::INQUIRY_VARIABLES,
             'failure_reasons' => collect(FailureReasons::DEFAULTS)->map(fn ($text, $code) => [
                 'code' => $code, 'label' => FailureReasons::LABELS[$code], 'default' => $text,
             ])->values(),
@@ -362,10 +363,8 @@ class WhatsAppSettingsController extends Controller
 
     private function validateTemplate(Request $request, int $merchantId, ?WaTemplate $template = null): array
     {
-        // The driver's own words and contact details may only go to the admin, never to customers
-        $allowed = $request->input('event') === 'failed_admin'
-            ? array_merge(WaTemplate::VARIABLES, WaTemplate::ADMIN_VARIABLES)
-            : WaTemplate::VARIABLES;
+        // The driver's own words, contact details and questions may only go to the admin, never to customers
+        $allowed = WaTemplate::allowedVariables($request->input('event'));
         return $request->validate([
             'name' => ['required', 'string', 'max:512', Rule::unique('wa_templates')->where(fn ($q) => $q->where('merchant_id', $merchantId)->where('language', $request->input('language', 'id')))->ignore($template?->id)],
             'language'             => 'required|string|max:15',
@@ -386,6 +385,7 @@ class WhatsAppSettingsController extends Controller
             'driver_name' => 'Driver Contoh', 'tracking_token' => 'contoh', 'tracking_url' => config('whatsapp.tracking_base_url') . '/track/contoh',
             'eta_minutes' => '5', 'failure_reason' => FailureReasons::DEFAULTS['address_not_found'], 'products' => 'Air Mineral Galon 19L x2', 'order_value' => 'Rp 44.000',
             'failure_detail' => 'Address not found', 'customer_phone' => '0812-0000-0000', 'delivery_address' => 'Jl. Contoh No. 1',
+            'customer_contact' => 'Sari (0812-0000-0000)', 'customer_question' => 'Kak, pesanan saya sampai mana ya?',
         ];
     }
 

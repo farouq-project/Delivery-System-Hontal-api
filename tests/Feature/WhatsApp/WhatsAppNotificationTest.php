@@ -252,14 +252,18 @@ class WhatsAppNotificationTest extends TestCase
              'components' => $body('Kurir tiba {{1}} menit.')], // one value, the preset has two: left for the merchant
             ['id' => '4', 'name' => 'hontal_pesanan_diterima', 'language' => 'id', 'status' => 'APPROVED', 'category' => 'UTILITY',
              'components' => $body('Pesanan {{1}} diterima di {{2}}.')], // 'delivered' is taken by toko_terkirim
+            ['id' => '5', 'name' => 'hontal_pertanyaan_admin', 'language' => 'id', 'status' => 'PENDING', 'category' => 'UTILITY',
+             'components' => $body('Ada pertanyaan pelanggan yang perlu dibalas admin. Pelanggan: {{1}}. Pesan: {{2}}. Silakan balas melalui WhatsApp toko.')],
         ]])]);
 
-        $this->actingAs($owner)->postJson('/api/v1/whatsapp/templates/sync')->assertOk()->assertJsonPath('synced', 4);
+        $this->actingAs($owner)->postJson('/api/v1/whatsapp/templates/sync')->assertOk()->assertJsonPath('synced', 5);
 
         $mapped = \App\Models\WaTemplate::withoutGlobalScopes()->where('merchant_id', $merchant->id)->get()->keyBy('name');
         $this->assertSame(['assigned', ['customer_name', 'order_number', 'eta_minutes']],
             [$mapped['hontal_pesanan_dikirim']->event, $mapped['hontal_pesanan_dikirim']->parameters]);
         $this->assertSame('failed_admin', $mapped['hontal_kendala_admin']->event);
+        $this->assertSame(['inquiry_admin', ['customer_contact', 'customer_question']],
+            [$mapped['hontal_pertanyaan_admin']->event, $mapped['hontal_pertanyaan_admin']->parameters]);
         $this->assertNull($mapped['hontal_segera_tiba']->event);
         $this->assertNull($mapped['hontal_pesanan_diterima']->event);
         $this->assertSame('PENDING', $mapped['hontal_pesanan_dikirim']->meta_status);

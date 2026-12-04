@@ -39,9 +39,9 @@ trait WhatsAppTestHelpers
             'merchant_id' => $merchant->id, 'phone_number_id' => $phoneNumberId, 'waba_id' => '9999',
             'access_token' => 'token-' . $phoneNumberId, 'app_secret' => $appSecret, 'status' => 'active',
         ]);
-        // The templates as submitted to Meta (no buttons); the admin alert is added where a test needs it
+        // The customer templates as submitted to Meta (no buttons); the admin alerts are added where a test needs them
         foreach (WaTemplate::PRESETS as $name => [$event, $params]) {
-            if ($event !== 'failed_admin') {
+            if (!str_ends_with($event, '_admin')) {
                 $this->template($merchant, $name, $event, $params, $account->id);
             }
         }
@@ -61,6 +61,12 @@ trait WhatsAppTestHelpers
     {
         [$event, $params] = WaTemplate::PRESETS['hontal_kendala_admin'];
         return $this->template($merchant, 'hontal_kendala_admin', $event, $params);
+    }
+
+    protected function questionTemplate(Merchant $merchant): WaTemplate
+    {
+        [$event, $params] = WaTemplate::PRESETS['hontal_pertanyaan_admin'];
+        return $this->template($merchant, 'hontal_pertanyaan_admin', $event, $params);
     }
 
     protected function driverFor(Merchant $merchant, array $extra = []): Driver
