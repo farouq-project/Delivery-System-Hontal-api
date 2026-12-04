@@ -39,19 +39,28 @@ trait WhatsAppTestHelpers
             'merchant_id' => $merchant->id, 'phone_number_id' => $phoneNumberId, 'waba_id' => '9999',
             'access_token' => 'token-' . $phoneNumberId, 'app_secret' => $appSecret, 'status' => 'active',
         ]);
-        foreach ([
-            'assigned'  => ['hontal_pesanan_dikirim', ['customer_name', 'order_number', 'driver_name'], 'tracking_token'],
-            'arriving'  => ['hontal_segera_tiba', ['customer_name', 'eta_minutes'], null],
-            'delivered' => ['hontal_pesanan_diterima', ['order_number', 'merchant_name'], null],
-            'failed'    => ['hontal_pengiriman_kendala', ['order_number', 'failure_reason'], null],
-        ] as $event => [$name, $params, $button]) {
-            WaTemplate::create([
-                'merchant_id' => $merchant->id, 'wa_account_id' => $account->id, 'name' => $name, 'language' => 'id',
-                'event' => $event, 'parameters' => $params, 'button_url_parameter' => $button,
-                'body_text' => implode(' ', array_map(fn ($i) => '{{' . ($i + 1) . '}}', array_keys($params))), 'is_active' => true,
-            ]);
+        // The templates as submitted to Meta (no buttons); the admin alert is added where a test needs it
+        foreach (WaTemplate::PRESETS as $name => [$event, $params]) {
+            if ($event !== 'failed_admin') {
+                $this->template($merchant, $name, $event, $params, $account->id);
+            }
         }
         return [$merchant, $owner, $account];
+    }
+
+    protected function template(Merchant $merchant, string $name, string $event, array $params, ?int $accountId = null, ?string $button = null): WaTemplate
+    {
+        return WaTemplate::create([
+            'merchant_id' => $merchant->id, 'wa_account_id' => $accountId, 'name' => $name, 'language' => 'id',
+            'event' => $event, 'parameters' => $params, 'button_url_parameter' => $button,
+            'body_text' => implode(' ', array_map(fn ($i) => 'teks {{' . ($i + 1) . '}}', array_keys($params))) . ' selesai.', 'is_active' => true,
+        ]);
+    }
+
+    protected function adminTemplate(Merchant $merchant): WaTemplate
+    {
+        [$event, $params] = WaTemplate::PRESETS['hontal_kendala_admin'];
+        return $this->template($merchant, 'hontal_kendala_admin', $event, $params);
     }
 
     protected function driverFor(Merchant $merchant, array $extra = []): Driver

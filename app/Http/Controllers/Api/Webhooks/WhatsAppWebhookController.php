@@ -9,6 +9,7 @@ use App\Models\WaAccount;
 use App\Models\WaConversation;
 use App\Models\WaMessage;
 use App\Services\WhatsApp\PhoneNumber;
+use App\Services\WhatsApp\TrackingAutoReply;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -141,7 +142,7 @@ class WhatsAppWebhookController extends Controller
             );
 
             $type = (string) ($m['type'] ?? 'unknown');
-            WaMessage::create([
+            $message = WaMessage::create([
                 'merchant_id' => $account->merchant_id, 'wa_account_id' => $account->id, 'wa_conversation_id' => $conversation->id,
                 'direction' => 'inbound', 'type' => $type, 'wa_id' => $waId, 'wamid' => $m['id'] ?? null,
                 'body' => $m['text']['body'] ?? $m[$type]['caption'] ?? "[{$type}]",
@@ -151,6 +152,12 @@ class WhatsAppWebhookController extends Controller
                 'profile_name' => $name ?? $conversation->profile_name,
                 'last_inbound_at' => $at, 'last_message_at' => $at, 'unread_count' => $conversation->unread_count + 1,
             ]);
+
+            try {
+                app(TrackingAutoReply::class)->handle($account, $conversation, $message, $at);
+            } catch (\Throwable $e) {
+                report($e); // the message is stored either way; Meta must still get its 200
+            }
         }
     }
 

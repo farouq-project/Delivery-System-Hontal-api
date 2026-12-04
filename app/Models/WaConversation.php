@@ -15,6 +15,7 @@ class WaConversation extends Model
     protected $fillable = [
         'merchant_id', 'wa_account_id', 'wa_id', 'customer_id', 'profile_name',
         'last_inbound_at', 'last_outbound_at', 'last_message_at', 'unread_count',
+        'needs_attention', 'attention_reason', 'attention_at',
     ];
 
     protected $casts = [
@@ -22,6 +23,8 @@ class WaConversation extends Model
         'last_outbound_at' => 'datetime',
         'last_message_at'  => 'datetime',
         'unread_count'     => 'integer',
+        'needs_attention'  => 'boolean',
+        'attention_at'     => 'datetime',
     ];
 
     /** Free-form text is allowed within 24 hours of the customer's last message. */

@@ -30,32 +30,44 @@ class WhatsAppNotificationTest extends TestCase
         return WaMessage::withoutGlobalScope(MerchantScope::class)->orderBy('id')->get();
     }
 
-    public function test_assigning_a_driver_sends_the_template_with_the_tracking_link(): void
+    public function test_assigning_a_driver_sends_the_template_with_the_eta(): void
     {
-        [$merchant, $owner] = $this->merchantWithWhatsApp();
-        $driver = $this->driverFor($merchant, ['driver_name' => 'Asep Saepudin']);
-        $order  = $this->orderFor($merchant);
+        [$merchant, $owner] = $this->merchantWithWhatsApp(['eta_fallback_minutes' => 45]);
+        $driver = $this->driverFor($merchant, ['driver_name' => 'Asep Saepudin']); // no GPS position: fallback minutes
+        $order  = $this->orderFor($merchant, ['order_number' => 'ORD-20261204-0001']);
         $this->fakeGraphOk('wamid.ASSIGNED');
 
         app(OrderService::class)->transition($order, 'assigned', $owner, ['driver_id' => $driver->id]);
 
-        $order->refresh();
         $message = $this->messages()->sole();
         $this->assertSame('assigned', $message->event);
         $this->assertSame('sent', $message->status);
         $this->assertSame('wamid.ASSIGNED', $message->wamid);
         $this->assertSame('6281200001234', $message->wa_id);
-        $this->assertNotNull($order->tracking_token);
-        $this->assertStringContainsString($order->tracking_token, $message->body);
+        $this->assertSame('teks Ibu Sari teks ORD-20261204-0001 teks 45 selesai.', $message->body);
 
         Http::assertSent(fn (Request $r) => str_ends_with($r->url(), '/1111/messages')
             && $r->hasHeader('Authorization', 'Bearer token-1111')
             && $r['to'] === '6281200001234'
             && $r['template']['name'] === 'hontal_pesanan_dikirim'
-            && $r['template']['components'][0]['parameters'][0]['text'] === 'Ibu Sari'
-            && $r['template']['components'][0]['parameters'][2]['text'] === 'Asep Saepudin'
-            && $r['template']['components'][1]['sub_type'] === 'url'
-            && $r['template']['components'][1]['parameters'][0]['text'] === $order->tracking_token);
+            && count($r['template']['components']) === 1 // the submitted templates have no button
+            && $r['template']['components'][0]['parameters'][2]['text'] === '45');
+    }
+
+    public function test_a_template_with_a_link_button_gets_the_tracking_token(): void
+    {
+        [$merchant, $owner] = $this->merchantWithWhatsApp();
+        \App\Models\WaTemplate::withoutGlobalScopes()->where('merchant_id', $merchant->id)->where('event', 'assigned')
+            ->update(['button_url_parameter' => 'tracking_token']);
+        $order = $this->orderFor($merchant);
+        $this->fakeGraphOk();
+
+        app(OrderService::class)->transition($order, 'assigned', $owner);
+
+        $token = $order->fresh()->tracking_token;
+        $this->assertNotNull($token);
+        Http::assertSent(fn (Request $r) => $r['template']['components'][1]['sub_type'] === 'url'
+            && $r['template']['components'][1]['parameters'][0]['text'] === $token);
     }
 
     public function test_delivery_and_failure_send_their_own_templates(): void
@@ -221,6 +233,36 @@ class WhatsAppNotificationTest extends TestCase
         $this->assertSame('database', $job->connection);
         $this->assertSame('whatsapp', $job->queue);
         $this->assertTrue($job->afterCommit);
+    }
+
+    public function test_syncing_maps_hontals_templates_to_their_events(): void
+    {
+        $merchant = \App\Models\Merchant::factory()->create();
+        $owner = \App\Models\User::factory()->create(['role' => 'merchant_owner', 'merchant_id' => $merchant->id]);
+        \App\Models\WaAccount::create(['merchant_id' => $merchant->id, 'phone_number_id' => '5555', 'waba_id' => '9999',
+            'access_token' => 't', 'status' => 'active']);
+        $this->template($merchant, 'toko_terkirim', 'delivered', ['order_number']); // the merchant's own, already mapped
+        $body = fn (string $text) => [['type' => 'BODY', 'text' => $text]];
+        Http::fake([self::GRAPH => Http::response(['data' => [
+            ['id' => '1', 'name' => 'hontal_pesanan_dikirim', 'language' => 'id', 'status' => 'PENDING', 'category' => 'UTILITY',
+             'components' => $body('Halo {{1}}, pesanan {{2}} diantar, estimasi {{3}} menit.')],
+            ['id' => '2', 'name' => 'hontal_kendala_admin', 'language' => 'id', 'status' => 'APPROVED', 'category' => 'UTILITY',
+             'components' => $body('Pesanan {{1}} oleh {{2}}: {{3}}. Pelanggan {{4}}.')],
+            ['id' => '3', 'name' => 'hontal_segera_tiba', 'language' => 'id', 'status' => 'APPROVED', 'category' => 'UTILITY',
+             'components' => $body('Kurir tiba {{1}} menit.')], // one value, the preset has two: left for the merchant
+            ['id' => '4', 'name' => 'hontal_pesanan_diterima', 'language' => 'id', 'status' => 'APPROVED', 'category' => 'UTILITY',
+             'components' => $body('Pesanan {{1}} diterima di {{2}}.')], // 'delivered' is taken by toko_terkirim
+        ]])]);
+
+        $this->actingAs($owner)->postJson('/api/v1/whatsapp/templates/sync')->assertOk()->assertJsonPath('synced', 4);
+
+        $mapped = \App\Models\WaTemplate::withoutGlobalScopes()->where('merchant_id', $merchant->id)->get()->keyBy('name');
+        $this->assertSame(['assigned', ['customer_name', 'order_number', 'eta_minutes']],
+            [$mapped['hontal_pesanan_dikirim']->event, $mapped['hontal_pesanan_dikirim']->parameters]);
+        $this->assertSame('failed_admin', $mapped['hontal_kendala_admin']->event);
+        $this->assertNull($mapped['hontal_segera_tiba']->event);
+        $this->assertNull($mapped['hontal_pesanan_diterima']->event);
+        $this->assertSame('PENDING', $mapped['hontal_pesanan_dikirim']->meta_status);
     }
 
     public function test_settings_default_to_everything_off(): void

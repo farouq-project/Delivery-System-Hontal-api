@@ -30,4 +30,13 @@ return [
     'road_factor'       => 1.3,
     'default_speed_kmh' => 20,
     'default_eta_minutes' => 5,
+
+    // ETA in the "driver assigned" message: the driver's GPS (no older than this) through the stops
+    // before the order, plus handover minutes per stop; otherwise the merchant's fallback minutes
+    'position_max_age_minutes'     => 15,
+    'default_stop_minutes'         => 3,
+    'default_eta_fallback_minutes' => 60,
+
+    // Tracking auto-reply: at most one per order, and one admin alert per customer, in this many minutes
+    'auto_reply_cooldown_minutes' => 10,
 ];

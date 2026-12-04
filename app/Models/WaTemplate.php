@@ -19,6 +19,15 @@ class WaTemplate extends Model
     /** Extra variables only the admin alert (failed_admin) may use */
     public const ADMIN_VARIABLES = ['failure_detail', 'customer_phone', 'delivery_address'];
 
+    /** Hontal's standard templates: a sync from Meta maps them to their event and {{n}} values */
+    public const PRESETS = [
+        'hontal_pesanan_dikirim'    => ['assigned', ['customer_name', 'order_number', 'eta_minutes']],
+        'hontal_segera_tiba'        => ['arriving', ['customer_name', 'eta_minutes']],
+        'hontal_pesanan_diterima'   => ['delivered', ['order_number', 'merchant_name']],
+        'hontal_pengiriman_kendala' => ['failed', ['order_number', 'failure_reason']],
+        'hontal_kendala_admin'      => ['failed_admin', ['order_number', 'driver_name', 'failure_detail', 'customer_phone']],
+    ];
+
     protected static function booted(): void
     {
         static::addGlobalScope(new MerchantScope());

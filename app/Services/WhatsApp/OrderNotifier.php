@@ -39,6 +39,10 @@ class OrderNotifier
             return null;
         }
 
+        if ($event === 'assigned' && !isset($extra['eta_minutes'])) {
+            $extra['eta_minutes'] = app(AssignmentEta::class)->minutes($order, $settings);
+        }
+
         $message = $this->queue($order, $event, $account, $template, PhoneNumber::toWaId($order->customer_phone),
             $this->variables($order, $settings, $extra), 'The order has no valid WhatsApp number.');
 

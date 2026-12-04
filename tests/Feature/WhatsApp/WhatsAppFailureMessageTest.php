@@ -73,8 +73,7 @@ class WhatsAppFailureMessageTest extends TestCase
     public function test_the_admin_number_gets_an_alert_with_the_drivers_words(): void
     {
         [$merchant] = $this->merchantWithWhatsApp(['notify_assigned' => false, 'admin_wa_number' => '0813-9999-0000'], '4444');
-        WaTemplate::create(['merchant_id' => $merchant->id, 'name' => 'hontal_kendala_admin', 'language' => 'id', 'event' => 'failed_admin',
-            'parameters' => ['order_number', 'driver_name', 'failure_detail'], 'is_active' => true]);
+        $this->adminTemplate($merchant);
         $owner = \App\Models\User::where('merchant_id', $merchant->id)->first();
         $order = $this->orderFor($merchant, ['status' => 'in_progress']);
         $this->fakeGraphOk();

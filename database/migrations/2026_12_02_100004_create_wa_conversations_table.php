@@ -21,10 +21,14 @@ return new class extends Migration
             $table->timestamp('last_outbound_at')->nullable();
             $table->timestamp('last_message_at')->nullable();
             $table->unsignedInteger('unread_count')->default(0);
+            $table->boolean('needs_attention')->default(false);   // a question the auto-reply could not answer
+            $table->string('attention_reason')->nullable();
+            $table->timestamp('attention_at')->nullable();
             $table->timestamps();
 
             $table->unique(['wa_account_id', 'wa_id']);
             $table->index(['merchant_id', 'last_message_at']);
+            $table->index(['merchant_id', 'needs_attention']);
         });
     }
 

@@ -297,6 +297,8 @@ Route::prefix('v1')->group(function () {
         Route::post('templates/sync',       [WhatsAppSettingsController::class, 'syncTemplates']);
         Route::put('templates/{template}',  [WhatsAppSettingsController::class, 'updateTemplate']);
         Route::delete('templates/{template}', [WhatsAppSettingsController::class, 'destroyTemplate']);
+        Route::get('attention',             [WhatsAppSettingsController::class, 'attention']);
+        Route::post('conversations/{conversation}/resolve', [WhatsAppSettingsController::class, 'resolveAttention']);
     });
 
     // ─── USER MANAGEMENT (developer / super_admin / merchant_owner) ───

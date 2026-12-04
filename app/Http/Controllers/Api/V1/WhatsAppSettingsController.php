@@ -7,6 +7,7 @@ use App\Models\DeliveryOrder;
 use App\Models\Scopes\MerchantScope;
 use App\Models\TenantWaSetting;
 use App\Models\WaAccount;
+use App\Models\WaConversation;
 use App\Models\WaMessage;
 use App\Models\WaTemplate;
 use App\Services\WhatsApp\FailureReasons;
@@ -46,10 +47,27 @@ class WhatsAppSettingsController extends Controller
             'notify_failed'    => 'sometimes|boolean',
             'eta_minutes'      => 'sometimes|integer|min:1|max:60',
             'avg_speed_kmh'    => 'sometimes|integer|min:5|max:80',
+            'stop_minutes'     => 'sometimes|integer|min:0|max:30',
+            'eta_fallback_minutes' => 'sometimes|integer|min:5|max:240',
             'admin_wa_number'  => 'sometimes|nullable|string|max:32',
             'failure_messages'   => 'sometimes|nullable|array',
             'failure_messages.*' => 'nullable|string|max:200',
+            'auto_reply_enabled'    => 'sometimes|boolean',
+            'auto_reply_keywords'   => 'sometimes|nullable|array|max:30',
+            'auto_reply_keywords.*' => 'nullable|string|max:50',
+            'auto_reply_text'       => 'sometimes|nullable|string|max:1000',
         ]);
+        if (array_key_exists('auto_reply_keywords', $data)) {
+            $keywords = collect($data['auto_reply_keywords'] ?? [])->map(fn ($k) => mb_strtolower(trim((string) $k)))->filter()->unique()->values()->all();
+            $data['auto_reply_keywords'] = $keywords && $keywords !== TenantWaSetting::DEFAULT_KEYWORDS ? $keywords : null; // null = defaults
+        }
+        if (array_key_exists('auto_reply_text', $data)) {
+            $text = trim((string) $data['auto_reply_text']);
+            if ($text !== '' && !str_contains($text, '{link}')) {
+                return response()->json(['message' => 'The reply must contain {link}.', 'errors' => ['auto_reply_text' => ['The reply must contain {link}, where the tracking link goes.']]], 422);
+            }
+            $data['auto_reply_text'] = $text !== '' && $text !== TenantWaSetting::DEFAULT_REPLY ? $text : null;
+        }
         if (!empty($data['admin_wa_number']) && !PhoneNumber::toWaId($data['admin_wa_number'])) {
             return response()->json(['message' => 'Not a valid WhatsApp number.', 'errors' => ['admin_wa_number' => ['Not a valid WhatsApp number.']]], 422);
         }
@@ -211,13 +229,63 @@ class WhatsAppSettingsController extends Controller
                 continue;
             }
             $body = collect($t['components'] ?? [])->firstWhere('type', 'BODY')['text'] ?? null;
-            WaTemplate::updateOrCreate(
+            $template = WaTemplate::updateOrCreate(
                 ['merchant_id' => $merchantId, 'name' => $t['name'], 'language' => $t['language']],
                 ['wa_account_id' => $account->id, 'category' => $t['category'] ?? null, 'body_text' => $body,
                  'meta_template_id' => $t['id'] ?? null, 'meta_status' => $t['status'] ?? null],
             );
+            $this->applyPreset($template, $merchantId);
         }
         return response()->json(['data' => WaTemplate::where('merchant_id', $merchantId)->orderBy('event')->orderBy('name')->get(), 'synced' => count($remote)]);
+    }
+
+    /**
+     * Hontal's standard templates get their event and {{n}} values, but only when the template
+     * is not mapped yet, nothing else is mapped to that event, and its {{n}} count matches.
+     */
+    private function applyPreset(WaTemplate $template, int $merchantId): void
+    {
+        [$event, $parameters] = WaTemplate::PRESETS[$template->name] ?? [null, null];
+        if (!$event || $template->event || $template->parameters) {
+            return;
+        }
+        preg_match_all('/\{\{(\d+)\}\}/', (string) $template->body_text, $m);
+        $slots = $m[1] ? max(array_map('intval', $m[1])) : 0;
+        $taken = WaTemplate::where('merchant_id', $merchantId)->where('event', $event)->whereKeyNot($template->id)->exists();
+        if ($slots === count($parameters) && !$taken) {
+            $template->update(['event' => $event, 'parameters' => $parameters]);
+        }
+    }
+
+    // ── Customer questions the auto-reply could not answer ─────────────────────────────
+
+    public function attention(Request $request): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        $chats = WaConversation::where('merchant_id', $merchantId)
+            ->where('needs_attention', true)
+            ->orderByDesc('attention_at')
+            ->limit(50)
+            ->get();
+        $lastQuestion = WaMessage::where('merchant_id', $merchantId)
+            ->whereIn('wa_conversation_id', $chats->pluck('id'))
+            ->where('direction', 'inbound')
+            ->orderBy('id')
+            ->get(['wa_conversation_id', 'body', 'created_at'])
+            ->keyBy('wa_conversation_id'); // keyBy keeps the latest per chat
+
+        return response()->json(['data' => $chats->map(fn (WaConversation $c) => [
+            'id' => $c->id, 'wa_id' => $c->wa_id, 'profile_name' => $c->profile_name, 'reason' => $c->attention_reason,
+            'flagged_at' => $c->attention_at, 'last_inbound_at' => $c->last_inbound_at,
+            'last_message' => $lastQuestion[$c->id]->body ?? null,
+        ])]);
+    }
+
+    public function resolveAttention(Request $request, WaConversation $conversation): JsonResponse
+    {
+        abort_unless((int) $conversation->merchant_id === $this->merchantId($request), 404);
+        $conversation->update(['needs_attention' => false, 'unread_count' => 0]);
+        return response()->json(null, 204);
     }
 
     // ── Order log ───────────────────────────────────────────────────────────────────────
@@ -266,7 +334,11 @@ class WhatsAppSettingsController extends Controller
         $settings = TenantWaSetting::forMerchant($merchantId);
         $account  = $this->account($merchantId);
         return [
-            'settings' => $settings->only(['enabled', 'notify_assigned', 'notify_arriving', 'notify_delivered', 'notify_failed', 'eta_minutes', 'avg_speed_kmh', 'failure_messages', 'admin_wa_number']),
+            'settings' => $settings->only(['enabled', 'notify_assigned', 'notify_arriving', 'notify_delivered', 'notify_failed', 'eta_minutes', 'avg_speed_kmh',
+                                           'stop_minutes', 'eta_fallback_minutes', 'failure_messages', 'admin_wa_number',
+                                           'auto_reply_enabled', 'auto_reply_keywords', 'auto_reply_text']),
+            'auto_reply_defaults' => ['keywords' => TenantWaSetting::DEFAULT_KEYWORDS, 'text' => TenantWaSetting::DEFAULT_REPLY],
+            'attention_count' => WaConversation::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->where('needs_attention', true)->count(),
             'account'  => $account ? [
                 'id' => $account->id, 'connection_type' => $account->connection_type, 'phone_number_id' => $account->phone_number_id,
                 'waba_id' => $account->waba_id, 'display_phone_number' => $account->display_phone_number, 'verified_name' => $account->verified_name,
