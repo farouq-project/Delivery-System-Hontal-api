@@ -15,7 +15,7 @@ class WaConversation extends Model
     protected $fillable = [
         'merchant_id', 'wa_account_id', 'wa_id', 'customer_id', 'profile_name',
         'last_inbound_at', 'last_outbound_at', 'last_message_at', 'unread_count',
-        'needs_attention', 'attention_reason', 'attention_at',
+        'needs_attention', 'attention_reason', 'attention_at', 'unanswered_since', 'unanswered_alerted_at',
     ];
 
     protected $casts = [
@@ -25,6 +25,8 @@ class WaConversation extends Model
         'unread_count'     => 'integer',
         'needs_attention'  => 'boolean',
         'attention_at'     => 'datetime',
+        'unanswered_since' => 'datetime',
+        'unanswered_alerted_at' => 'datetime',
     ];
 
     /** Free-form text is allowed within 24 hours of the customer's last message. */
@@ -34,8 +36,9 @@ class WaConversation extends Model
     }
 
     /**
-     * Closes this customer's open questions (the ones the auto-reply could not answer).
-     * $by: auto_reply | admin | app_reply. Returns how many were open.
+     * The customer was answered: closes their open questions and ends the unanswered stretch
+     * (no unanswered-message alert follows). $by: auto_reply | admin | app_reply | reply.
+     * Returns how many questions were open.
      */
     public function resolveQuestions(string $by): int
     {
@@ -44,8 +47,8 @@ class WaConversation extends Model
             ->whereNotNull('attention_reason')
             ->whereNull('resolved_at')
             ->update(['resolved_at' => now(), 'resolved_by' => $by]);
-        if ($resolved || $this->needs_attention) {
-            $this->update(['needs_attention' => false]);
+        if ($resolved || $this->needs_attention || $this->unanswered_since || $this->unanswered_alerted_at) {
+            $this->update(['needs_attention' => false, 'unanswered_since' => null, 'unanswered_alerted_at' => null]);
         }
         return $resolved;
     }

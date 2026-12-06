@@ -3,7 +3,6 @@
 namespace App\Services\WhatsApp;
 
 use App\Jobs\SendWhatsAppMessage;
-use App\Models\Customer;
 use App\Models\DeliveryOrder;
 use App\Models\MerchantSetting;
 use App\Models\Scopes\MerchantScope;
@@ -11,13 +10,9 @@ use App\Models\TenantWaSetting;
 use App\Models\WaAccount;
 use App\Models\WaConversation;
 use App\Models\WaMessage;
-use App\Models\WaTemplate;
-use App\Services\Alerts\AdminAlerts;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Str;
 
 /**
  * Answers "where is my order?" with the order's tracking link.
@@ -33,7 +28,7 @@ use Illuminate\Support\Str;
  */
 class TrackingAutoReply
 {
-    public function __construct(private readonly AdminAlerts $alerts) {}
+    public function __construct(private readonly CustomerQuestionAlert $alert) {}
 
     public function handle(WaAccount $account, WaConversation $conversation, WaMessage $inbound, CarbonInterface $sentAt): ?WaMessage
     {
@@ -115,94 +110,36 @@ class TrackingAutoReply
 
     /**
      * No single order to answer about: the question stays open for the merchant, and the admins
-     * are alerted on every channel (not more than once per customer per cooldown).
+     * are alerted on every channel — once per waiting customer: not again while an alert for this
+     * unanswered stretch is out, nor within the cooldown. This alert also counts as the stretch's
+     * unanswered-message alert, so the same message never alerts twice.
      */
     private function flag(WaAccount $account, WaConversation $conversation, TenantWaSetting $settings, WaMessage $inbound, Collection $orders, ?string $reason): void
     {
         $reason ??= $orders->isEmpty() ? 'no_active_order' : 'several_active_orders';
-        $alertDue = !$conversation->attention_at || $conversation->attention_at->lt(now()->subMinutes($this->cooldown()));
+        $alertDue = $conversation->unanswered_alerted_at === null
+            && (!$conversation->attention_at || $conversation->attention_at->lt(now()->subMinutes($this->cooldown())));
 
         $inbound->update(['attention_reason' => $reason]);
         $conversation->update([
-            'needs_attention'  => true,
-            'attention_reason' => $reason,
-            'attention_at'     => $alertDue ? now() : $conversation->attention_at,
+            'needs_attention'       => true,
+            'attention_reason'      => $reason,
+            'attention_at'          => $alertDue ? now() : $conversation->attention_at,
+            'unanswered_alerted_at' => $conversation->unanswered_alerted_at ?? ($conversation->unanswered_since ? now() : null),
         ]);
         if (!$alertDue) {
             return;
         }
 
-        $name = ($conversation->customer_id
-            ? Customer::withoutGlobalScope(MerchantScope::class)->whereKey($conversation->customer_id)->value('customer_name')
-            : null) ?: $conversation->profile_name;
-        $phone = PhoneNumber::display($conversation->wa_id);
-        $contact = $name ? "{$name} ({$phone})" : $phone;
         $situation = match ($reason) {
             'no_active_order'       => 'tidak ada pesanan yang sedang diantar untuk nomor ini',
             'several_active_orders' => $orders->count() . ' pesanan sedang diantar untuk nomor ini',
             default                 => 'pelacakan publik sedang nonaktif',
         };
-
-        $whatsapp = $this->alertAdmin($account, $conversation, $settings, $inbound, $orders, $name, $phone, $situation);
+        $whatsapp = $this->alert->send($account, $conversation, collect([$inbound]), 'question', $situation, $orders);
         if ($whatsapp) {
             $inbound->update(['alert_message_id' => $whatsapp->id]);
         }
-        $this->alerts->send(
-            (int) $account->merchant_id, 'question', 'Pertanyaan pelanggan perlu dibalas',
-            $contact . ': “' . Str::limit(trim((string) $inbound->body), 200) . '” — ' . $situation . '.',
-            config('whatsapp.dashboard_url') . '/settings?tab=whatsapp',
-            ['source_message_id' => $inbound->id, 'order_id' => $orders->count() === 1 ? $orders->first()->id : null],
-            $whatsapp,
-        );
-    }
-
-    /**
-     * The WhatsApp alert to the admin number: the question alert template, or without one the
-     * failed-delivery admin template with the note where the driver's failure text normally goes.
-     */
-    private function alertAdmin(WaAccount $account, WaConversation $conversation, TenantWaSetting $settings, WaMessage $inbound, Collection $orders, ?string $name, string $phone, string $situation): ?WaMessage
-    {
-        $to = PhoneNumber::toWaId($settings->admin_wa_number);
-        if (!$to) {
-            return null;
-        }
-        $merchantId = (int) $account->merchant_id;
-        $template = WaTemplate::forEvent($merchantId, 'inquiry_admin');
-        if (!$template) {
-            $template = WaTemplate::forEvent($merchantId, 'failed_admin');
-            if (!$template) {
-                return null;
-            }
-            Log::warning('[WA] no template for customer question alerts; using the failed-delivery admin template', [
-                'merchant_id' => $merchantId, 'template' => $template->name,
-            ]);
-        }
-
-        $variables = [
-            'order_number'   => $orders->pluck('order_number')->implode(', ') ?: '-',
-            'driver_name'    => $orders->map(fn ($o) => $o->driver()->withoutGlobalScopes()->value('driver_name'))->filter()->unique()->implode(', ') ?: '-',
-            'failure_detail' => 'Pertanyaan pelanggan belum dibalas otomatis (' . $situation . '): "'
-                . Str::limit((string) $inbound->body, 120) . '". Mohon dibalas manual.',
-            'customer_phone' => $phone,
-            'customer_name'  => $name ?: '-',
-            // hontal_pertanyaan_admin: "Pelanggan: {{1}}. Pesan: {{2}}."
-            'customer_contact'  => $name ? "{$name} ({$phone})" : $phone,
-            'customer_question' => Str::limit(trim((string) $inbound->body), 300),
-        ];
-
-        ['payload' => $payload, 'body' => $body] = TemplateMessage::build($template, $variables, $to);
-        $adminChat = WaConversation::withoutGlobalScope(MerchantScope::class)->firstOrCreate(
-            ['wa_account_id' => $account->id, 'wa_id' => $to],
-            ['merchant_id' => $account->merchant_id],
-        );
-        $alert = [
-            'order_id' => $orders->count() === 1 ? $orders->first()->id : null, 'event' => 'inquiry_admin', 'type' => 'template',
-            'template_name' => $template->name, 'body' => $body, 'payload' => $payload,
-        ];
-        // Logged, not sent, when the admin number is the shop's own: Meta would reject it
-        return $this->push($account, $adminChat, $account->isOwnNumber($to)
-            ? $alert + ['status' => 'skipped', 'error_message' => WaAccount::OWN_NUMBER_ERROR]
-            : $alert);
     }
 
     /** Logs an outgoing message and queues the send (unless it is logged as skipped). */

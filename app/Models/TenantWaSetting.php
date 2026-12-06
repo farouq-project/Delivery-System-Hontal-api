@@ -27,6 +27,7 @@ class TenantWaSetting extends Model
         'eta_minutes', 'avg_speed_kmh', 'stop_minutes', 'eta_fallback_minutes', 'failure_messages', 'admin_wa_number',
         'auto_reply_enabled', 'auto_reply_keywords', 'auto_reply_text',
         'alert_in_app', 'alert_push', 'alert_email', 'alert_emails',
+        'unanswered_alert_enabled', 'unanswered_minutes', 'quiet_hours_enabled', 'quiet_start', 'quiet_end',
     ];
 
     protected $casts = [
@@ -46,6 +47,9 @@ class TenantWaSetting extends Model
         'alert_push'   => 'boolean',
         'alert_email'  => 'boolean',
         'alert_emails' => 'array',
+        'unanswered_alert_enabled' => 'boolean',
+        'unanswered_minutes'       => 'integer',
+        'quiet_hours_enabled'      => 'boolean',
     ];
 
     /** The merchant's settings, or unsaved defaults (everything off). Works without a logged-in user. */
@@ -61,6 +65,9 @@ class TenantWaSetting extends Model
                 'alert_in_app' => true,
                 'alert_push'   => true,
                 'alert_email'  => false,
+                'unanswered_alert_enabled' => true,
+                'unanswered_minutes'       => 10,
+                'quiet_hours_enabled'      => false,
             ]);
     }
 

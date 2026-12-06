@@ -74,6 +74,10 @@ class SendWhatsAppMessage implements ShouldQueue
         if ($message->wa_conversation_id) {
             WaConversation::withoutGlobalScope(MerchantScope::class)->whereKey($message->wa_conversation_id)
                 ->update(['last_outbound_at' => now(), 'last_message_at' => now()]);
+            // A reply typed in Hontal answers the customer (order notification templates do not)
+            if ($message->event === 'reply') {
+                WaConversation::withoutGlobalScope(MerchantScope::class)->find($message->wa_conversation_id)?->resolveQuestions('reply');
+            }
         }
     }
 

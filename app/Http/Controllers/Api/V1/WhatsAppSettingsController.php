@@ -12,7 +12,9 @@ use App\Models\WaAccount;
 use App\Models\WaConversation;
 use App\Models\WaMessage;
 use App\Models\WaTemplate;
+use App\Models\AdminAlert;
 use App\Services\Alerts\AdminAlerts;
+use App\Services\WhatsApp\UnansweredWatcher;
 use App\Services\Alerts\WebPush;
 use App\Services\WhatsApp\FailureReasons;
 use App\Services\WhatsApp\PhoneNumber;
@@ -65,7 +67,18 @@ class WhatsAppSettingsController extends Controller
             'alert_email'    => 'sometimes|boolean',
             'alert_emails'   => 'sometimes|nullable|array|max:5',
             'alert_emails.*' => 'nullable|email:rfc|max:190',
+            'unanswered_alert_enabled' => 'sometimes|boolean',
+            'unanswered_minutes'       => 'sometimes|integer|min:2|max:240',
+            'quiet_hours_enabled'      => 'sometimes|boolean',
+            'quiet_start'              => 'sometimes|nullable|date_format:H:i',
+            'quiet_end'                => 'sometimes|nullable|date_format:H:i',
         ]);
+        $quietOn = $data['quiet_hours_enabled'] ?? TenantWaSetting::forMerchant($merchantId)->quiet_hours_enabled;
+        $quietStart = array_key_exists('quiet_start', $data) ? $data['quiet_start'] : TenantWaSetting::forMerchant($merchantId)->quiet_start;
+        $quietEnd = array_key_exists('quiet_end', $data) ? $data['quiet_end'] : TenantWaSetting::forMerchant($merchantId)->quiet_end;
+        if ($quietOn && (!$quietStart || !$quietEnd || substr((string) $quietStart, 0, 5) === substr((string) $quietEnd, 0, 5))) {
+            return response()->json(['message' => 'Set different start and end times for quiet hours.', 'errors' => ['quiet_start' => ['Set different start and end times.']]], 422);
+        }
         if (array_key_exists('alert_emails', $data)) {
             $data['alert_emails'] = collect($data['alert_emails'] ?? [])->map(fn ($e) => mb_strtolower(trim((string) $e)))->filter()->unique()->values()->all() ?: null;
         }
@@ -292,7 +305,15 @@ class WhatsAppSettingsController extends Controller
             ->where('event', 'app_reply')->orderBy('id')->get(['wa_conversation_id', 'body', 'created_at'])
             ->keyBy('wa_conversation_id'); // keyBy keeps the latest per chat
 
-        $data = $questions->groupBy('wa_conversation_id')->map(function ($asked, $chatId) use ($chats, $customers, $alerts, $appReplies) {
+        $channels = AdminAlert::where('merchant_id', $merchantId)->whereIn('source_message_id', $questions->pluck('id'))
+            ->where('channel', '<>', 'in_app')->orderBy('id')->get(['source_message_id', 'channel', 'status', 'error'])
+            ->groupBy('source_message_id');
+        $inApp = AdminAlert::where('merchant_id', $merchantId)->whereIn('source_message_id', $questions->pluck('id'))
+            ->where('channel', 'in_app')->pluck('source_message_id')->unique()->flip();
+        $settings = TenantWaSetting::forMerchant($merchantId);
+        $heldUntil = UnansweredWatcher::quietUntil($settings, UnansweredWatcher::timezone($merchantId));
+
+        $data = $questions->groupBy('wa_conversation_id')->map(function ($asked, $chatId) use ($chats, $customers, $alerts, $appReplies, $channels, $inApp, $heldUntil) {
             $chat = $chats[$chatId];
             return [
                 'id' => $chat->id, 'wa_id' => $chat->wa_id, 'profile_name' => $chat->profile_name,
@@ -304,6 +325,13 @@ class WhatsAppSettingsController extends Controller
                         : null,
                 ])->values(),
                 'latest_at' => $asked->last()->created_at,
+                'waiting_since' => $chat->unanswered_since ?? $asked->first()->created_at,
+                // Alerts sent for this customer's waiting messages, per channel (bell, push, email, WhatsApp)
+                'alert_channels' => $asked->flatMap(fn (WaMessage $q) => ($channels[$q->id] ?? collect())->map(fn ($a) => [
+                        'channel' => $a->channel, 'status' => $a->status, 'error' => $a->error,
+                    ])->when(isset($inApp[$q->id]), fn ($c) => $c->prepend(['channel' => 'in_app', 'status' => 'sent', 'error' => null])))
+                    ->unique('channel')->values(),
+                'alert_held_until' => $chat->unanswered_since && !$chat->unanswered_alerted_at ? $heldUntil : null,
                 'last_app_reply' => isset($appReplies[$chatId]) ? ['body' => $appReplies[$chatId]->body, 'at' => $appReplies[$chatId]->created_at] : null,
             ];
         })->sortByDesc('latest_at')->values();
@@ -424,7 +452,10 @@ class WhatsAppSettingsController extends Controller
             'settings' => $settings->only(['enabled', 'notify_assigned', 'notify_arriving', 'notify_delivered', 'notify_failed', 'eta_minutes', 'avg_speed_kmh',
                                            'stop_minutes', 'eta_fallback_minutes', 'failure_messages', 'admin_wa_number',
                                            'auto_reply_enabled', 'auto_reply_keywords', 'auto_reply_text',
-                                           'alert_in_app', 'alert_push', 'alert_email', 'alert_emails']),
+                                           'alert_in_app', 'alert_push', 'alert_email', 'alert_emails',
+                                           'unanswered_alert_enabled', 'unanswered_minutes', 'quiet_hours_enabled'])
+                + ['quiet_start' => $settings->quiet_start ? substr((string) $settings->quiet_start, 0, 5) : null,
+                   'quiet_end' => $settings->quiet_end ? substr((string) $settings->quiet_end, 0, 5) : null],
             'alert_channels' => [
                 'push_configured'  => WebPush::configured(),
                 'email_configured' => AdminAlerts::emailConfigured(),

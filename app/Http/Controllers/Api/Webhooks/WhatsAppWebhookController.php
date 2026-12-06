@@ -10,6 +10,7 @@ use App\Models\WaConversation;
 use App\Models\WaMessage;
 use App\Services\WhatsApp\PhoneNumber;
 use App\Services\WhatsApp\TrackingAutoReply;
+use App\Services\WhatsApp\UnansweredWatcher;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -162,6 +163,12 @@ class WhatsAppWebhookController extends Controller
                 'last_inbound_at' => $at, 'last_message_at' => $at, 'unread_count' => $conversation->unread_count + 1,
             ]);
 
+            try {
+                // First the unanswered clock (a tracking auto-reply may answer right after)
+                app(UnansweredWatcher::class)->received($account, $conversation, $message);
+            } catch (\Throwable $e) {
+                report($e);
+            }
             try {
                 app(TrackingAutoReply::class)->handle($account, $conversation, $message, $at);
             } catch (\Throwable $e) {
