@@ -340,7 +340,8 @@ class WhatsAppAutoReplyTest extends TestCase
 
         $this->actingAs($owner)->getJson('/api/v1/whatsapp/attention')
             ->assertOk()->assertJsonPath('data.0.wa_id', self::CUSTOMER)
-            ->assertJsonPath('data.0.reason', 'no_active_order')->assertJsonPath('data.0.last_message', 'sampai mana?');
+            ->assertJsonPath('data.0.questions.0.reason', 'no_active_order')->assertJsonPath('data.0.questions.0.body', 'sampai mana?');
+        $this->actingAs($owner)->getJson('/api/v1/whatsapp/settings')->assertJsonPath('data.attention_count', 1);
         $this->actingAs($otherOwner)->getJson('/api/v1/whatsapp/attention')->assertOk()->assertJsonCount(0, 'data');
         $this->actingAs($otherOwner)->postJson("/api/v1/whatsapp/conversations/{$chat->id}/resolve")->assertNotFound();
 

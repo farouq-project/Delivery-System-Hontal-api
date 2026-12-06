@@ -33,6 +33,23 @@ class WaConversation extends Model
         return $this->last_inbound_at !== null && $this->last_inbound_at->gt(now()->subDay());
     }
 
+    /**
+     * Closes this customer's open questions (the ones the auto-reply could not answer).
+     * $by: auto_reply | admin | app_reply. Returns how many were open.
+     */
+    public function resolveQuestions(string $by): int
+    {
+        $resolved = WaMessage::withoutGlobalScope(MerchantScope::class)
+            ->where('wa_conversation_id', $this->id)
+            ->whereNotNull('attention_reason')
+            ->whereNull('resolved_at')
+            ->update(['resolved_at' => now(), 'resolved_by' => $by]);
+        if ($resolved || $this->needs_attention) {
+            $this->update(['needs_attention' => false]);
+        }
+        return $resolved;
+    }
+
     public function messages()
     {
         return $this->hasMany(WaMessage::class);

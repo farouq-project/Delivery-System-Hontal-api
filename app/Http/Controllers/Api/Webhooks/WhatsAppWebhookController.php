@@ -20,9 +20,13 @@ use Illuminate\Support\Facades\Log;
  * WhatsApp Cloud API webhook (one URL for every merchant).
  *
  * GET  — Meta's verification handshake (platform verify token or the account's own).
- * POST — message statuses and incoming messages. The merchant comes from
- *        value.metadata.phone_number_id; the X-Hub-Signature-256 signature is checked with
- *        that account's app secret, or the platform app secret when the account has none.
+ * POST — message statuses and incoming messages ("messages" field), and replies the business
+ *        sent from the WhatsApp Business app ("smb_message_echoes", coexistence). The merchant
+ *        comes from value.metadata.phone_number_id; the X-Hub-Signature-256 signature is checked
+ *        with that account's app secret, or the platform app secret when the account has none.
+ *
+ * Meta's timestamps are Unix seconds; they are stored in the app's time zone like every other
+ * time in the database.
  */
 class WhatsAppWebhookController extends Controller
 {
@@ -50,7 +54,8 @@ class WhatsAppWebhookController extends Controller
         $rejected  = 0;
         foreach ($payload['entry'] ?? [] as $entry) {
             foreach ($entry['changes'] ?? [] as $change) {
-                if (($change['field'] ?? null) !== 'messages') {
+                $field = $change['field'] ?? null;
+                if ($field !== 'messages' && $field !== 'smb_message_echoes') {
                     continue;
                 }
                 $value   = $change['value'] ?? [];
@@ -66,8 +71,12 @@ class WhatsAppWebhookController extends Controller
                     Log::warning('[WA WEBHOOK] signature rejected', ['wa_account_id' => $account->id]);
                     continue;
                 }
-                $this->statuses($account, $value['statuses'] ?? []);
-                $this->incoming($account, $value);
+                if ($field === 'messages') {
+                    $this->statuses($account, $value['statuses'] ?? []);
+                    $this->incoming($account, $value);
+                } else {
+                    $this->appReplies($account, $value['message_echoes'] ?? []);
+                }
                 $account->forceFill(['last_webhook_at' => now()])->saveQuietly();
                 $processed++;
             }
@@ -99,7 +108,7 @@ class WhatsAppWebhookController extends Controller
             if (!$message || $message->status === 'failed') {
                 continue;
             }
-            $at = isset($s['timestamp']) ? Carbon::createFromTimestamp((int) $s['timestamp']) : now();
+            $at = $this->at($s['timestamp'] ?? null);
             $status = $s['status'] ?? '';
 
             if ($status === 'failed') {
@@ -133,7 +142,7 @@ class WhatsAppWebhookController extends Controller
             if ($waId === '' || WaMessage::withoutGlobalScope(MerchantScope::class)->where('wamid', $m['id'] ?? '')->exists()) {
                 continue; // Meta can deliver the same event twice
             }
-            $at   = isset($m['timestamp']) ? Carbon::createFromTimestamp((int) $m['timestamp']) : now();
+            $at   = $this->at($m['timestamp'] ?? null);
             $name = collect($value['contacts'] ?? [])->firstWhere('wa_id', $waId)['profile']['name'] ?? null;
 
             $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->firstOrCreate(
@@ -159,6 +168,43 @@ class WhatsAppWebhookController extends Controller
                 report($e); // the message is stored either way; Meta must still get its 200
             }
         }
+    }
+
+    /**
+     * Replies the business sent from the WhatsApp Business app (coexistence): logged in the
+     * customer's chat, and they answer that customer's open questions.
+     */
+    private function appReplies(WaAccount $account, array $echoes): void
+    {
+        foreach ($echoes as $e) {
+            $waId = (string) ($e['to'] ?? '');
+            if ($waId === '' || WaMessage::withoutGlobalScope(MerchantScope::class)->where('wamid', $e['id'] ?? '')->exists()) {
+                continue;
+            }
+            $at   = $this->at($e['timestamp'] ?? null);
+            $type = (string) ($e['type'] ?? 'unknown');
+
+            $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->firstOrCreate(
+                ['wa_account_id' => $account->id, 'wa_id' => $waId],
+                ['merchant_id' => $account->merchant_id, 'customer_id' => $this->customerId((int) $account->merchant_id, $waId)],
+            );
+            WaMessage::create([
+                'merchant_id' => $account->merchant_id, 'wa_account_id' => $account->id, 'wa_conversation_id' => $conversation->id,
+                'direction' => 'outbound', 'event' => 'app_reply', 'type' => $type, 'wa_id' => $waId, 'wamid' => $e['id'] ?? null,
+                'body' => $e['text']['body'] ?? $e[$type]['caption'] ?? "[{$type}]",
+                'payload' => $e, 'status' => 'sent', 'sent_at' => $at,
+            ]);
+            $conversation->update(['last_outbound_at' => $at, 'last_message_at' => $at]);
+            $conversation->resolveQuestions('app_reply');
+        }
+    }
+
+    /** A Meta timestamp (Unix seconds) in the app's time zone; now when missing. */
+    private function at(mixed $timestamp): Carbon
+    {
+        return is_numeric($timestamp)
+            ? Carbon::createFromTimestamp((int) $timestamp)->setTimezone(config('app.timezone'))
+            : now();
     }
 
     /** The merchant's customer with this WhatsApp number, if any */

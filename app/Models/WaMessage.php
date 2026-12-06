@@ -19,6 +19,7 @@ class WaMessage extends Model
         'merchant_id', 'wa_account_id', 'wa_conversation_id', 'order_id', 'direction', 'event', 'type',
         'template_name', 'wa_id', 'body', 'payload', 'wamid', 'status', 'error_code', 'error_message',
         'attempts', 'dedupe_key', 'sent_at', 'delivered_at', 'read_at', 'failed_at',
+        'attention_reason', 'resolved_at', 'resolved_by', 'alert_message_id',
     ];
 
     protected $hidden = ['payload'];
@@ -30,6 +31,7 @@ class WaMessage extends Model
         'delivered_at' => 'datetime',
         'read_at'      => 'datetime',
         'failed_at'    => 'datetime',
+        'resolved_at'  => 'datetime',
     ];
 
     public function order()

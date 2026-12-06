@@ -64,6 +64,7 @@ Route::prefix('v1')->group(function () {
 
     // ─── PUBLIC TRACKING (no auth) ────────────────────────────────────
     Route::middleware('throttle:60,1')->get('track/{token}', [TrackingController::class, 'show']);
+    Route::middleware('throttle:120,1')->get('track/{token}/meta', [TrackingController::class, 'meta']); // link previews
 
     // ─── UNAUTHENTICATED UTILITIES ───────────────────────────────────
     Route::middleware('throttle:30,1')->get('utils/parse-maps-link', function (\Illuminate\Http\Request $request) {

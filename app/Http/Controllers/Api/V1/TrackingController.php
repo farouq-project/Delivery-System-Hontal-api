@@ -23,33 +23,11 @@ class TrackingController extends Controller
 
     public function show(string $token): JsonResponse
     {
-        // Random tracking token; the older ULID links work while tracking.allow_ulid_links is on
-        $find = fn (string $column) => DeliveryOrder::withoutGlobalScope(MerchantScope::class)
-            ->with(['merchant', 'driver', 'depot'])
-            ->where($column, $token)
-            ->first();
-        $order = $find('tracking_token');
-        if (!$order && config('tracking.allow_ulid_links')) {
-            $order = $find('ulid');
+        $found = $this->visibleOrder($token, ['merchant', 'driver', 'depot']);
+        if ($found instanceof JsonResponse) {
+            return $found;
         }
-
-        if (! $order) {
-            return response()->json(['message' => 'Tracking information not found.'], 404);
-        }
-
-        $settings = MerchantSetting::where('merchant_id', $order->merchant_id)->first();
-
-        if ($settings && ! $settings->public_tracking_enabled) {
-            return response()->json(['message' => 'Tracking is not available for this order.'], 404);
-        }
-
-        // Check expiry for completed orders
-        if ($settings?->tracking_expiry_hours && in_array($order->status, ['delivered', 'failed'])) {
-            $completedAt = $order->delivered_at ?? $order->failed_at ?? $order->updated_at;
-            if ($completedAt && now()->isAfter($completedAt->addHours($settings->tracking_expiry_hours))) {
-                return response()->json(['message' => 'Tracking link has expired.'], 404);
-            }
-        }
+        [$order, $settings] = $found;
 
         // Backend uses 'in_transit'; tracking page expects 'in_progress'
         $status = $order->status === 'in_transit' ? 'in_progress' : $order->status;
@@ -105,6 +83,63 @@ class TrackingController extends Controller
                 'depot_longitude'         => $depotLng,
             ],
         ]);
+    }
+
+    /**
+     * For link previews (Open Graph) of the tracking page: the order number and the merchant's
+     * name only, never customer details. Same visibility rules as the tracking page itself.
+     */
+    public function meta(string $token): JsonResponse
+    {
+        $found = $this->visibleOrder($token, ['merchant']);
+        if ($found instanceof JsonResponse) {
+            return $found;
+        }
+        [$order] = $found;
+
+        return response()->json(['data' => [
+            'order_number'  => $order->order_number,
+            'merchant_name' => $order->merchant?->company_name,
+        ]]);
+    }
+
+    /**
+     * The order behind a tracking link, with the merchant's settings, or the 404 the page shows:
+     * unknown link, public tracking switched off, or expired after completion.
+     *
+     * @return array{0: DeliveryOrder, 1: ?MerchantSetting}|JsonResponse
+     */
+    private function visibleOrder(string $token, array $with): array|JsonResponse
+    {
+        // Random tracking token; the older ULID links work while tracking.allow_ulid_links is on
+        $find = fn (string $column) => DeliveryOrder::withoutGlobalScope(MerchantScope::class)
+            ->with($with)
+            ->where($column, $token)
+            ->first();
+        $order = $find('tracking_token');
+        if (!$order && config('tracking.allow_ulid_links')) {
+            $order = $find('ulid');
+        }
+
+        if (! $order) {
+            return response()->json(['message' => 'Tracking information not found.'], 404);
+        }
+
+        $settings = MerchantSetting::where('merchant_id', $order->merchant_id)->first();
+
+        if ($settings && ! $settings->public_tracking_enabled) {
+            return response()->json(['message' => 'Tracking is not available for this order.'], 404);
+        }
+
+        // Check expiry for completed orders
+        if ($settings?->tracking_expiry_hours && in_array($order->status, ['delivered', 'failed'])) {
+            $completedAt = $order->delivered_at ?? $order->failed_at ?? $order->updated_at;
+            if ($completedAt && now()->isAfter($completedAt->addHours($settings->tracking_expiry_hours))) {
+                return response()->json(['message' => 'Tracking link has expired.'], 404);
+            }
+        }
+
+        return [$order, $settings];
     }
 
     /**

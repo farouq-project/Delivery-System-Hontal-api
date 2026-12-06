@@ -26,7 +26,8 @@ use Illuminate\Support\Str;
  * then) and the sender has exactly one of the merchant's orders on the way. At most one reply
  * per order per cooldown. With no order or several on the way nothing is replied: the chat is
  * flagged for the merchant and the admin number gets the question alert (hontal_pertanyaan_admin),
- * at most once per cooldown.
+ * at most once per cooldown. Each flagged question stays open until a later auto-reply, the admin
+ * or a reply from the WhatsApp Business app answers that customer.
  */
 class TrackingAutoReply
 {
@@ -101,25 +102,30 @@ class TrackingAutoReply
         $link = config('whatsapp.tracking_base_url') . '/track/' . $order->ensureTrackingToken();
         $text = str_replace('{link}', $link, $settings->replyText());
 
+        $conversation->resolveQuestions('auto_reply'); // earlier questions from this customer are answered too
         return $this->push($account, $conversation, [
             'order_id' => $order->id, 'event' => 'auto_reply', 'type' => 'text', 'body' => $text,
             'payload' => WhatsAppClient::textPayload($conversation->wa_id, $text, true),
         ]);
     }
 
-    /** No single order to answer about: flag the chat and alert the admin (not more than once per cooldown). */
+    /**
+     * No single order to answer about: the question stays open for the merchant, and the admin
+     * is alerted (not more than once per customer per cooldown).
+     */
     private function flag(WaAccount $account, WaConversation $conversation, TenantWaSetting $settings, WaMessage $inbound, Collection $orders, ?string $reason): void
     {
         $reason ??= $orders->isEmpty() ? 'no_active_order' : 'several_active_orders';
         $alertDue = !$conversation->attention_at || $conversation->attention_at->lt(now()->subMinutes($this->cooldown()));
 
+        $inbound->update(['attention_reason' => $reason]);
         $conversation->update([
             'needs_attention'  => true,
             'attention_reason' => $reason,
             'attention_at'     => $alertDue ? now() : $conversation->attention_at,
         ]);
-        if ($alertDue) {
-            $this->alertAdmin($account, $conversation, $settings, $inbound, $orders, $reason);
+        if ($alertDue && ($alert = $this->alertAdmin($account, $conversation, $settings, $inbound, $orders, $reason))) {
+            $inbound->update(['alert_message_id' => $alert->id]);
         }
     }
 
@@ -127,18 +133,18 @@ class TrackingAutoReply
      * The question alert template. Without one, the failed-delivery admin template is used, with
      * the note where the driver's failure text normally goes.
      */
-    private function alertAdmin(WaAccount $account, WaConversation $conversation, TenantWaSetting $settings, WaMessage $inbound, Collection $orders, string $reason): void
+    private function alertAdmin(WaAccount $account, WaConversation $conversation, TenantWaSetting $settings, WaMessage $inbound, Collection $orders, string $reason): ?WaMessage
     {
         $to = PhoneNumber::toWaId($settings->admin_wa_number);
         if (!$to) {
-            return;
+            return null;
         }
         $merchantId = (int) $account->merchant_id;
         $template = WaTemplate::forEvent($merchantId, 'inquiry_admin');
         if (!$template) {
             $template = WaTemplate::forEvent($merchantId, 'failed_admin');
             if (!$template) {
-                return;
+                return null;
             }
             Log::warning('[WA] no template for customer question alerts; using the failed-delivery admin template', [
                 'merchant_id' => $merchantId, 'template' => $template->name,
@@ -172,20 +178,26 @@ class TrackingAutoReply
             ['wa_account_id' => $account->id, 'wa_id' => $to],
             ['merchant_id' => $account->merchant_id],
         );
-        $this->push($account, $adminChat, [
+        $alert = [
             'order_id' => $orders->count() === 1 ? $orders->first()->id : null, 'event' => 'inquiry_admin', 'type' => 'template',
             'template_name' => $template->name, 'body' => $body, 'payload' => $payload,
-        ]);
+        ];
+        // Logged, not sent, when the admin number is the shop's own: Meta would reject it
+        return $this->push($account, $adminChat, $account->isOwnNumber($to)
+            ? $alert + ['status' => 'skipped', 'error_message' => WaAccount::OWN_NUMBER_ERROR]
+            : $alert);
     }
 
-    /** Logs an outgoing message and queues the send. */
+    /** Logs an outgoing message and queues the send (unless it is logged as skipped). */
     private function push(WaAccount $account, WaConversation $conversation, array $attributes): WaMessage
     {
         $message = WaMessage::create($attributes + [
             'merchant_id' => $account->merchant_id, 'wa_account_id' => $account->id, 'wa_conversation_id' => $conversation->id,
             'direction' => 'outbound', 'wa_id' => $conversation->wa_id, 'status' => 'queued',
         ]);
-        SendWhatsAppMessage::dispatch($message->id);
+        if ($message->status === 'queued') {
+            SendWhatsAppMessage::dispatch($message->id);
+        }
         return $message;
     }
 

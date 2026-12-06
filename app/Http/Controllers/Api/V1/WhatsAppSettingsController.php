@@ -3,7 +3,9 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
+use App\Models\Customer;
 use App\Models\DeliveryOrder;
+use App\Models\Merchant;
 use App\Models\Scopes\MerchantScope;
 use App\Models\TenantWaSetting;
 use App\Models\WaAccount;
@@ -70,6 +72,9 @@ class WhatsAppSettingsController extends Controller
         }
         if (!empty($data['admin_wa_number']) && !PhoneNumber::toWaId($data['admin_wa_number'])) {
             return response()->json(['message' => 'Not a valid WhatsApp number.', 'errors' => ['admin_wa_number' => ['Not a valid WhatsApp number.']]], 422);
+        }
+        if (!empty($data['admin_wa_number']) && $this->account($merchantId)?->isOwnNumber(PhoneNumber::toWaId($data['admin_wa_number']))) {
+            return response()->json(['message' => WaAccount::OWN_NUMBER_ERROR, 'errors' => ['admin_wa_number' => [WaAccount::OWN_NUMBER_ERROR]]], 422);
         }
         if (isset($data['failure_messages'])) {
             $unknown = array_diff(array_keys($data['failure_messages']), array_keys(FailureReasons::DEFAULTS));
@@ -259,33 +264,51 @@ class WhatsAppSettingsController extends Controller
 
     // ── Customer questions the auto-reply could not answer ─────────────────────────────
 
+    /** Open questions, each with its own text, time and admin alert, grouped by customer (latest first). */
     public function attention(Request $request): JsonResponse
     {
         $merchantId = $this->merchantId($request);
-        $chats = WaConversation::where('merchant_id', $merchantId)
-            ->where('needs_attention', true)
-            ->orderByDesc('attention_at')
-            ->limit(50)
-            ->get();
-        $lastQuestion = WaMessage::where('merchant_id', $merchantId)
-            ->whereIn('wa_conversation_id', $chats->pluck('id'))
-            ->where('direction', 'inbound')
-            ->orderBy('id')
-            ->get(['wa_conversation_id', 'body', 'created_at'])
-            ->keyBy('wa_conversation_id'); // keyBy keeps the latest per chat
+        $questions = $this->openQuestions($merchantId)->orderBy('id')->limit(200)->get();
+        $alerts = WaMessage::where('merchant_id', $merchantId)
+            ->whereIn('id', $questions->pluck('alert_message_id')->filter())
+            ->get(['id', 'status', 'error_code', 'error_message'])
+            ->keyBy('id');
+        $chats = WaConversation::where('merchant_id', $merchantId)->whereIn('id', $questions->pluck('wa_conversation_id'))->get()->keyBy('id');
+        $customers = Customer::where('merchant_id', $merchantId)->whereIn('id', $chats->pluck('customer_id')->filter())->pluck('customer_name', 'id');
 
-        return response()->json(['data' => $chats->map(fn (WaConversation $c) => [
-            'id' => $c->id, 'wa_id' => $c->wa_id, 'profile_name' => $c->profile_name, 'reason' => $c->attention_reason,
-            'flagged_at' => $c->attention_at, 'last_inbound_at' => $c->last_inbound_at,
-            'last_message' => $lastQuestion[$c->id]->body ?? null,
-        ])]);
+        $data = $questions->groupBy('wa_conversation_id')->map(function ($asked, $chatId) use ($chats, $customers, $alerts) {
+            $chat = $chats[$chatId];
+            return [
+                'id' => $chat->id, 'wa_id' => $chat->wa_id, 'profile_name' => $chat->profile_name,
+                'customer_name' => $customers[$chat->customer_id] ?? null,
+                'questions' => $asked->map(fn (WaMessage $q) => [
+                    'id' => $q->id, 'body' => $q->body, 'received_at' => $q->created_at, 'reason' => $q->attention_reason,
+                    'alert' => ($alert = $alerts[$q->alert_message_id] ?? null)
+                        ? ['status' => $alert->status, 'error' => $alert->error_message, 'error_code' => $alert->error_code]
+                        : null,
+                ])->values(),
+                'latest_at' => $asked->last()->created_at,
+            ];
+        })->sortByDesc('latest_at')->values();
+
+        return response()->json(['data' => $data]);
     }
 
     public function resolveAttention(Request $request, WaConversation $conversation): JsonResponse
     {
         abort_unless((int) $conversation->merchant_id === $this->merchantId($request), 404);
-        $conversation->update(['needs_attention' => false, 'unread_count' => 0]);
+        $conversation->resolveQuestions('admin');
+        $conversation->update(['unread_count' => 0]);
         return response()->json(null, 204);
+    }
+
+    private function openQuestions(int $merchantId)
+    {
+        return WaMessage::withoutGlobalScope(MerchantScope::class)
+            ->where('merchant_id', $merchantId)
+            ->where('direction', 'inbound')
+            ->whereNotNull('attention_reason')
+            ->whereNull('resolved_at');
     }
 
     // ── Order log ───────────────────────────────────────────────────────────────────────
@@ -298,10 +321,18 @@ class WhatsAppSettingsController extends Controller
             ->where('order_id', $order->id)
             ->orderBy('id')
             ->get();
-        return response()->json(['data' => $messages->map(fn ($m) => $this->messageRow($m))]);
+        return response()->json([
+            'data'     => $messages->map(fn ($m) => $this->messageRow($m)),
+            'timezone' => $this->timezone((int) $order->merchant_id), // times are shown in the merchant's zone
+        ]);
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────────────────
+
+    private function timezone(int $merchantId): string
+    {
+        return Merchant::withoutGlobalScopes()->whereKey($merchantId)->value('timezone') ?: config('app.timezone');
+    }
 
     private function merchantId(Request $request): int
     {
@@ -338,7 +369,9 @@ class WhatsAppSettingsController extends Controller
                                            'stop_minutes', 'eta_fallback_minutes', 'failure_messages', 'admin_wa_number',
                                            'auto_reply_enabled', 'auto_reply_keywords', 'auto_reply_text']),
             'auto_reply_defaults' => ['keywords' => TenantWaSetting::DEFAULT_KEYWORDS, 'text' => TenantWaSetting::DEFAULT_REPLY],
-            'attention_count' => WaConversation::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->where('needs_attention', true)->count(),
+            'attention_count' => $this->openQuestions($merchantId)->distinct()->count('wa_conversation_id'),
+            'admin_number_is_business' => (bool) $account?->isOwnNumber(PhoneNumber::toWaId($settings->admin_wa_number)),
+            'timezone' => $this->timezone($merchantId),
             'account'  => $account ? [
                 'id' => $account->id, 'connection_type' => $account->connection_type, 'phone_number_id' => $account->phone_number_id,
                 'waba_id' => $account->waba_id, 'display_phone_number' => $account->display_phone_number, 'verified_name' => $account->verified_name,

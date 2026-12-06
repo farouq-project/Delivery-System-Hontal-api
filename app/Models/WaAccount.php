@@ -47,6 +47,15 @@ class WaAccount extends Model
     }
 
     /** Secret used to check webhook signatures: the account's own, else the platform app's. */
+    public const OWN_NUMBER_ERROR = "This is the shop's own WhatsApp number, and WhatsApp cannot send a message to itself. Set a different admin number.";
+
+    /** Whether a WhatsApp id is this account's own number (WhatsApp cannot send a message to itself). */
+    public function isOwnNumber(?string $waId): bool
+    {
+        $own = preg_replace('/\D+/', '', (string) $this->display_phone_number);
+        return $waId !== null && $own !== '' && $own === $waId;
+    }
+
     public function signingSecret(): ?string
     {
         return $this->app_secret ?: (config('whatsapp.app_secret') ?: null);

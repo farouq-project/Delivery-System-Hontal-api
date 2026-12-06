@@ -58,7 +58,9 @@ class OrderNotifier
         $template = WaTemplate::forEvent((int) $order->merchant_id, 'failed_admin');
         $to = PhoneNumber::toWaId($settings->admin_wa_number);
         if ($template && $to) {
-            $this->queue($order, 'failed_admin', $account, $template, $to, $this->variables($order, $settings, [], true), null);
+            // The shop's own number cannot be messaged: logged as skipped with the reason instead
+            $this->queue($order, 'failed_admin', $account, $template, $account->isOwnNumber($to) ? null : $to,
+                $this->variables($order, $settings, [], true), $account->isOwnNumber($to) ? WaAccount::OWN_NUMBER_ERROR : null);
         }
     }
 
