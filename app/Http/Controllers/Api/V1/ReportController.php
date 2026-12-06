@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\DeliveryOrder;
+use App\Services\Reports\ProductSalesSummary;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 
@@ -50,5 +51,19 @@ class ReportController extends Controller
                 'rows'       => $rows,
             ],
         ]);
+    }
+
+    /** Product sales summary for the Cashier Report: same orders and dates, without cancelled and failed orders */
+    public function productSummary(Request $request, ProductSalesSummary $summary)
+    {
+        $request->validate([
+            'start_date' => 'nullable|date',
+            'end_date'   => 'nullable|date',
+        ]);
+
+        $startDate = $request->start_date ?? now()->format('Y-m-d');
+        $endDate   = $request->end_date ?? now()->format('Y-m-d');
+
+        return response()->json(['data' => $summary->build((int) $request->user()->merchant_id, $startDate, $endDate)]);
     }
 }

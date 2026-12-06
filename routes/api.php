@@ -156,6 +156,7 @@ Route::prefix('v1')->group(function () {
 
         // Reports
         Route::get('reports/cashier-summary', [ReportController::class, 'cashierSummary']);
+        Route::get('reports/product-summary', [ReportController::class, 'productSummary']);
 
         // Routes
         Route::post('routes/generate',               [RouteController::class, 'generate']);
