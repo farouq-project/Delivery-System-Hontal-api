@@ -42,16 +42,15 @@ class HaversineMatrixTest extends TestCase
 
     public function test_known_distance_is_approximately_correct(): void
     {
-        // Bandung city center ≈ 7.6 km from test depot
+        // ≈ 9.0 km in a straight line (7.2 km south, 5.4 km east)
         $points = [
             ['lat' => -6.9175, 'lng' => 107.6191], // depot
-            ['lat' => -6.9824, 'lng' => 107.6679], // destination ~7.6 km away
+            ['lat' => -6.9824, 'lng' => 107.6679], // destination
         ];
 
         $result = $this->matrix->build($points);
 
-        $this->assertGreaterThan(7000, $result[0][1]['distance_m']);
-        $this->assertLessThan(9000, $result[0][1]['distance_m']);
+        $this->assertEqualsWithDelta(9005, $result[0][1]['distance_m'], 50);
     }
 
     public function test_duration_is_distance_over_speed(): void

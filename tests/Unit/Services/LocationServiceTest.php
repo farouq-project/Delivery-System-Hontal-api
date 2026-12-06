@@ -14,12 +14,12 @@ class LocationServiceTest extends TestCase
         $this->assertEqualsWithDelta(0.0, LocationService::distance(-6.9175, 107.6191, -6.9175, 107.6191), 0.001);
     }
 
-    public function test_distance_bandung_to_jakarta_is_approximately_140km(): void
+    public function test_distance_bandung_to_jakarta_is_about_116km_in_a_straight_line(): void
     {
-        // Bandung approx -6.92, 107.61 — Jakarta approx -6.20, 106.82
+        // Bandung approx -6.92, 107.61 — Jakarta approx -6.20, 106.82. distance() is the
+        // great-circle distance (≈116 km), not the road distance (≈140–150 km).
         $km = LocationService::distance(-6.9175, 107.6191, -6.2088, 106.8456);
-        $this->assertGreaterThan(120.0, $km);
-        $this->assertLessThan(160.0, $km);
+        $this->assertEqualsWithDelta(116.2, $km, 1.0);
     }
 
     public function test_distance_is_symmetric(): void

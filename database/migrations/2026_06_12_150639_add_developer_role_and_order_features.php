@@ -12,6 +12,13 @@ return new class extends Migration
         // SQLite (test env) stores ENUM as VARCHAR — MODIFY ENUM is MySQL-only
         if (DB::connection()->getDriverName() !== 'sqlite') {
             DB::statement("ALTER TABLE users MODIFY role ENUM('super_admin','developer','merchant_owner','dispatcher','driver') DEFAULT 'dispatcher'");
+        } else {
+            // SQLite keeps the original column (an enum is a CHECK constraint there): rebuild it
+            // the way MySQL has it, so tests run on the same schema. Test databases only.
+            // The roles are a plain string here; later migrations widen the MySQL enum only.
+            Schema::table('users', function (Blueprint $table) {
+                $table->string('role', 30)->default('dispatcher')->change();
+            });
         }
 
         Schema::table('delivery_orders', function (Blueprint $table) {
@@ -35,6 +42,10 @@ return new class extends Migration
 
         if (DB::connection()->getDriverName() !== 'sqlite') {
             DB::statement("ALTER TABLE customers MODIFY default_address TEXT NULL");
+        } else {
+            Schema::table('customers', function (Blueprint $table) {
+                $table->text('default_address')->nullable()->change();
+            });
         }
     }
 
