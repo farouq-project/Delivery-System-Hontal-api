@@ -2,7 +2,10 @@
 
 namespace App\Jobs;
 
+use App\Models\DeliveryOrder;
 use App\Models\Scopes\MerchantScope;
+use App\Models\TenantWaSetting;
+use App\Services\WhatsApp\OrderNotifier;
 use App\Models\WaAccount;
 use App\Models\WaConversation;
 use App\Models\WaMessage;
@@ -45,6 +48,10 @@ class SendWhatsAppMessage implements ShouldQueue
         if (!$message || $message->status !== 'queued') {
             return; // already sent, failed or removed
         }
+        if ($reason = $this->skipReason($message)) {
+            $message->update(['status' => 'skipped', 'error_message' => $reason]); // never sent later
+            return;
+        }
         $account = $message->wa_account_id ? WaAccount::withoutGlobalScope(MerchantScope::class)->find($message->wa_account_id) : null;
         if (!$account || $account->status !== 'active') {
             $this->markFailed($message, null, 'The WhatsApp number is not connected.');
@@ -68,6 +75,39 @@ class SendWhatsAppMessage implements ShouldQueue
             WaConversation::withoutGlobalScope(MerchantScope::class)->whereKey($message->wa_conversation_id)
                 ->update(['last_outbound_at' => now(), 'last_message_at' => now()]);
         }
+    }
+
+    /**
+     * Why a queued message must not go out now: WhatsApp or that notification was switched off,
+     * an order notification is more than whatsapp.max_delay_minutes late, or the order moved on.
+     */
+    private function skipReason(WaMessage $message): ?string
+    {
+        if ($message->event === 'test') {
+            return null;
+        }
+        $settings = TenantWaSetting::forMerchant((int) $message->merchant_id);
+        if (!$settings->enabled) {
+            return 'Not sent: WhatsApp notifications were switched off.';
+        }
+        if ($message->event === 'auto_reply' && !$settings->auto_reply_enabled) {
+            return 'Not sent: the auto-reply was switched off.';
+        }
+        if (!in_array($message->event, TenantWaSetting::EVENTS, true)) {
+            return null; // admin alerts and replies
+        }
+        if (!$settings->{"notify_{$message->event}"}) {
+            return "Not sent: the {$message->event} notification was switched off.";
+        }
+        $maxDelay = (int) config('whatsapp.max_delay_minutes', 30);
+        if ($message->created_at && $message->created_at->lt(now()->subMinutes($maxDelay))) {
+            return "Not sent: more than {$maxDelay} minutes late.";
+        }
+        $status = $message->order_id ? DeliveryOrder::withoutGlobalScope(MerchantScope::class)->whereKey($message->order_id)->value('status') : null;
+        if ($message->order_id && !OrderNotifier::stillValid($message->event, $status)) {
+            return "Not sent: the order is no longer {$message->event} (now {$status}).";
+        }
+        return null;
     }
 
     public function failed(?Throwable $e): void

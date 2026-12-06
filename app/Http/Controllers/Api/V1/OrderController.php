@@ -39,7 +39,7 @@ class OrderController extends Controller
     {
         $merchantId = $request->user()->merchant_id;
 
-        $query = DeliveryOrder::with(['driver:id,driver_name', 'customer:id,customer_name,vip_level'])
+        $query = DeliveryOrder::with(['driver:id,driver_name,last_seen', 'customer:id,customer_name,vip_level'])
             ->where('merchant_id', $merchantId)
             ->when($request->status,         fn($q, $s) => $q->where('status', $s))
             ->when($request->driver_id,      fn($q, $d) => $q->where('driver_id', $d))

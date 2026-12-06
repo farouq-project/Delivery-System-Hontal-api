@@ -71,7 +71,7 @@ class RouteController extends Controller
     private function loadFullRoute(Route $route): Route
     {
         $route->load(['assignments' => function ($q) {
-            $q->with(['driver:id,driver_name,phone,status,current_lat,current_lng',
+            $q->with(['driver:id,driver_name,phone,status,current_lat,current_lng,last_seen',
                       'stops' => fn($q) => $q->with('order:id,order_number,customer_name,delivery_address,delivery_latitude,delivery_longitude,status,requested_delivery_start,requested_delivery_end,product_name,items')->orderBy('stop_sequence')]);
         }]);
 

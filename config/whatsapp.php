@@ -39,4 +39,10 @@ return [
 
     // Tracking auto-reply: at most one per order, and one admin alert per customer, in this many minutes
     'auto_reply_cooldown_minutes' => 10,
+
+    // An order notification not sent within this many minutes of its trigger is skipped, never sent late
+    'max_delay_minutes' => 30,
+
+    // Links in admin alerts (web push, email, in-app) open the dashboard here
+    'dashboard_url' => rtrim((string) (env('FRONTEND_URL') ?: 'https://app.hontal.id'), '/'),
 ];

@@ -16,6 +16,7 @@ use App\Http\Controllers\Api\V1\OrderController;
 use App\Http\Controllers\Api\V1\ReportController;
 use App\Http\Controllers\Api\V1\CrmController;
 use App\Http\Controllers\Api\V1\WhatsAppSettingsController;
+use App\Http\Controllers\Api\V1\AlertsController;
 use App\Http\Controllers\Api\Webhooks\WhatsAppWebhookController;
 use App\Http\Controllers\Api\V1\RoadPathController;
 use App\Http\Controllers\Api\V1\RouteController;
@@ -139,6 +140,14 @@ Route::prefix('v1')->group(function () {
         Route::post('orders/bulk-update-cashier',  [OrderController::class, 'bulkUpdateCashier']);
         Route::post('orders/bulk-status',          [OrderController::class, 'bulkUpdateStatus']);
         Route::get('orders/{order}/whatsapp-messages', [WhatsAppSettingsController::class, 'orderMessages']);
+
+        // Admin alerts: the dashboard bell and this user's devices for web push
+        Route::get('alerts',                  [AlertsController::class, 'index']);
+        Route::post('alerts/read',            [AlertsController::class, 'markRead']);
+        Route::get('push/key',                [AlertsController::class, 'pushKey']);
+        Route::post('push/subscriptions',     [AlertsController::class, 'subscribe']);
+        Route::delete('push/subscriptions',   [AlertsController::class, 'unsubscribe']);
+        Route::post('push/test',              [AlertsController::class, 'testPush']);
         Route::post('orders/{order}/assign',  [OrderController::class, 'assign']);
         Route::post('orders/{order}/unassign', [OrderController::class, 'unassign']);
         Route::post('orders/{order}/status',  [OrderController::class, 'updateStatus']);

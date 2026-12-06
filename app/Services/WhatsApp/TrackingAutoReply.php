@@ -12,6 +12,7 @@ use App\Models\WaAccount;
 use App\Models\WaConversation;
 use App\Models\WaMessage;
 use App\Models\WaTemplate;
+use App\Services\Alerts\AdminAlerts;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
@@ -22,15 +23,18 @@ use Illuminate\Support\Str;
  * Answers "where is my order?" with the order's tracking link.
  *
  * Only when the merchant has it switched on (master switch included), the message matches one
- * of the merchant's keywords, it is under 24 hours old (WhatsApp allows free-form text only
- * then) and the sender has exactly one of the merchant's orders on the way. At most one reply
- * per order per cooldown. With no order or several on the way nothing is replied: the chat is
- * flagged for the merchant and the admin number gets the question alert (hontal_pertanyaan_admin),
- * at most once per cooldown. Each flagged question stays open until a later auto-reply, the admin
- * or a reply from the WhatsApp Business app answers that customer.
+ * of the merchant's keywords (typos forgiven, see TrackingKeywords), it is under 24 hours old
+ * (WhatsApp allows free-form text only then), the admin has not replied from the WhatsApp
+ * Business app in the last minutes, and the sender has exactly one of the merchant's orders on
+ * the way. At most one reply per order per cooldown. With no order or several on the way
+ * nothing is replied: the question stays open in Settings and the admins are alerted on every
+ * channel switched on (at most once per customer per cooldown). Each open question closes when a
+ * later auto-reply, the admin or a reply from the WhatsApp Business app answers that customer.
  */
 class TrackingAutoReply
 {
+    public function __construct(private readonly AdminAlerts $alerts) {}
+
     public function handle(WaAccount $account, WaConversation $conversation, WaMessage $inbound, CarbonInterface $sentAt): ?WaMessage
     {
         $merchantId = (int) $account->merchant_id;
@@ -42,8 +46,11 @@ class TrackingAutoReply
         if ($sentAt->lt(now()->subDay()) || $conversation->wa_id === PhoneNumber::toWaId($settings->admin_wa_number)) {
             return null; // outside the 24-hour window, or the admin's own number
         }
+        if ($this->adminIsReplying($conversation)) {
+            return null; // the admin is talking to this customer in the WhatsApp Business app
+        }
 
-        $orders     = $this->ordersOnTheWay($merchantId, $conversation->wa_id);
+        $orders     = self::ordersOnTheWay($merchantId, $conversation->wa_id);
         $trackingOn = (bool) (MerchantSetting::where('merchant_id', $merchantId)->value('public_tracking_enabled') ?? true);
 
         if ($orders->count() !== 1 || !$trackingOn) {
@@ -57,26 +64,13 @@ class TrackingAutoReply
         return Cache::lock("wa:auto-reply:{$order->id}", 10)->get(fn () => $this->reply($account, $conversation, $settings, $order)) ?: null;
     }
 
-    /** Case, spaces and punctuation are ignored: "Kurirnya di mana??" matches "kurirnya dimana". */
     public static function matches(string $text, array $keywords): bool
     {
-        $haystack = self::normalize($text);
-        foreach ($keywords as $keyword) {
-            $needle = self::normalize((string) $keyword);
-            if ($needle !== '' && str_contains($haystack, $needle)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static function normalize(string $text): string
-    {
-        return (string) preg_replace('/[^\p{L}\p{N}]+/u', '', mb_strtolower($text));
+        return TrackingKeywords::matches($text, $keywords);
     }
 
     /** The merchant's orders for this number that are on the way (Kirim orders are not notified) */
-    private function ordersOnTheWay(int $merchantId, string $waId): Collection
+    public static function ordersOnTheWay(int $merchantId, string $waId): Collection
     {
         return DeliveryOrder::withoutGlobalScope(MerchantScope::class)
             ->where('merchant_id', $merchantId)
@@ -86,6 +80,16 @@ class TrackingAutoReply
             ->get()
             ->filter(fn (DeliveryOrder $o) => PhoneNumber::toWaId($o->customer_phone) === $waId)
             ->values();
+    }
+
+    /** A reply sent from the WhatsApp Business app (coexistence) to this customer within the cooldown */
+    private function adminIsReplying(WaConversation $conversation): bool
+    {
+        return WaMessage::withoutGlobalScope(MerchantScope::class)
+            ->where('wa_conversation_id', $conversation->id)
+            ->where('event', 'app_reply')
+            ->where('created_at', '>=', now()->subMinutes($this->cooldown()))
+            ->exists();
     }
 
     private function reply(WaAccount $account, WaConversation $conversation, TenantWaSetting $settings, DeliveryOrder $order): ?WaMessage
@@ -110,8 +114,8 @@ class TrackingAutoReply
     }
 
     /**
-     * No single order to answer about: the question stays open for the merchant, and the admin
-     * is alerted (not more than once per customer per cooldown).
+     * No single order to answer about: the question stays open for the merchant, and the admins
+     * are alerted on every channel (not more than once per customer per cooldown).
      */
     private function flag(WaAccount $account, WaConversation $conversation, TenantWaSetting $settings, WaMessage $inbound, Collection $orders, ?string $reason): void
     {
@@ -124,16 +128,39 @@ class TrackingAutoReply
             'attention_reason' => $reason,
             'attention_at'     => $alertDue ? now() : $conversation->attention_at,
         ]);
-        if ($alertDue && ($alert = $this->alertAdmin($account, $conversation, $settings, $inbound, $orders, $reason))) {
-            $inbound->update(['alert_message_id' => $alert->id]);
+        if (!$alertDue) {
+            return;
         }
+
+        $name = ($conversation->customer_id
+            ? Customer::withoutGlobalScope(MerchantScope::class)->whereKey($conversation->customer_id)->value('customer_name')
+            : null) ?: $conversation->profile_name;
+        $phone = PhoneNumber::display($conversation->wa_id);
+        $contact = $name ? "{$name} ({$phone})" : $phone;
+        $situation = match ($reason) {
+            'no_active_order'       => 'tidak ada pesanan yang sedang diantar untuk nomor ini',
+            'several_active_orders' => $orders->count() . ' pesanan sedang diantar untuk nomor ini',
+            default                 => 'pelacakan publik sedang nonaktif',
+        };
+
+        $whatsapp = $this->alertAdmin($account, $conversation, $settings, $inbound, $orders, $name, $phone, $situation);
+        if ($whatsapp) {
+            $inbound->update(['alert_message_id' => $whatsapp->id]);
+        }
+        $this->alerts->send(
+            (int) $account->merchant_id, 'question', 'Pertanyaan pelanggan perlu dibalas',
+            $contact . ': “' . Str::limit(trim((string) $inbound->body), 200) . '” — ' . $situation . '.',
+            config('whatsapp.dashboard_url') . '/settings?tab=whatsapp',
+            ['source_message_id' => $inbound->id, 'order_id' => $orders->count() === 1 ? $orders->first()->id : null],
+            $whatsapp,
+        );
     }
 
     /**
-     * The question alert template. Without one, the failed-delivery admin template is used, with
-     * the note where the driver's failure text normally goes.
+     * The WhatsApp alert to the admin number: the question alert template, or without one the
+     * failed-delivery admin template with the note where the driver's failure text normally goes.
      */
-    private function alertAdmin(WaAccount $account, WaConversation $conversation, TenantWaSetting $settings, WaMessage $inbound, Collection $orders, string $reason): ?WaMessage
+    private function alertAdmin(WaAccount $account, WaConversation $conversation, TenantWaSetting $settings, WaMessage $inbound, Collection $orders, ?string $name, string $phone, string $situation): ?WaMessage
     {
         $to = PhoneNumber::toWaId($settings->admin_wa_number);
         if (!$to) {
@@ -151,16 +178,6 @@ class TrackingAutoReply
             ]);
         }
 
-        $name = ($conversation->customer_id
-            ? Customer::withoutGlobalScope(MerchantScope::class)->whereKey($conversation->customer_id)->value('customer_name')
-            : null) ?: $conversation->profile_name;
-        $phone = PhoneNumber::display($conversation->wa_id);
-
-        $situation = match ($reason) {
-            'no_active_order'       => 'tidak ada pesanan yang sedang diantar untuk nomor ini',
-            'several_active_orders' => $orders->count() . ' pesanan sedang diantar untuk nomor ini',
-            default                 => 'pelacakan publik sedang nonaktif',
-        };
         $variables = [
             'order_number'   => $orders->pluck('order_number')->implode(', ') ?: '-',
             'driver_name'    => $orders->map(fn ($o) => $o->driver()->withoutGlobalScopes()->value('driver_name'))->filter()->unique()->implode(', ') ?: '-',

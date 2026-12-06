@@ -5,6 +5,7 @@ namespace App\Services\Growth;
 use App\Analytics\AnalyticsRepository;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 
 /**
  * Computes a 0–100 Business Health Score for a merchant.

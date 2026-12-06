@@ -188,8 +188,10 @@ class WhatsAppWebhookController extends Controller
                 ['wa_account_id' => $account->id, 'wa_id' => $waId],
                 ['merchant_id' => $account->merchant_id, 'customer_id' => $this->customerId((int) $account->merchant_id, $waId)],
             );
+            $orders = TrackingAutoReply::ordersOnTheWay((int) $account->merchant_id, $waId);
             WaMessage::create([
                 'merchant_id' => $account->merchant_id, 'wa_account_id' => $account->id, 'wa_conversation_id' => $conversation->id,
+                'order_id' => $orders->count() === 1 ? $orders->first()->id : null, // shown in that order's WhatsApp log
                 'direction' => 'outbound', 'event' => 'app_reply', 'type' => $type, 'wa_id' => $waId, 'wamid' => $e['id'] ?? null,
                 'body' => $e['text']['body'] ?? $e[$type]['caption'] ?? "[{$type}]",
                 'payload' => $e, 'status' => 'sent', 'sent_at' => $at,

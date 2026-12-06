@@ -11,6 +11,7 @@ use App\Models\WaAccount;
 use App\Models\WaConversation;
 use App\Models\WaMessage;
 use App\Models\WaTemplate;
+use App\Services\Alerts\AdminAlerts;
 use Illuminate\Database\UniqueConstraintViolationException;
 
 /**
@@ -22,6 +23,39 @@ use Illuminate\Database\UniqueConstraintViolationException;
  */
 class OrderNotifier
 {
+    /** Order statuses in which each notification still makes sense */
+    private const STILL_VALID = [
+        'assigned'  => ['assigned', 'in_progress'],
+        'arriving'  => ['assigned', 'in_progress'],
+        'delivered' => ['delivered'],
+        'failed'    => ['failed'],
+    ];
+
+    public static function stillValid(string $event, ?string $status): bool
+    {
+        return in_array($status, self::STILL_VALID[$event] ?? [$event], true);
+    }
+
+    /**
+     * Logs a notification that will not be sent (switched off, too late, the order moved on), when
+     * it would otherwise have gone out. Never takes the order + event slot, so a later real change
+     * of status can still notify.
+     */
+    public function skip(DeliveryOrder $order, string $event, string $reason): ?WaMessage
+    {
+        $merchantId = (int) $order->merchant_id;
+        $account = WaAccount::activeFor($merchantId);
+        $template = WaTemplate::forEvent($merchantId, $event);
+        if ($order->delivery_type === 'hontal_kirim' || !TenantWaSetting::forMerchant($merchantId)->allows($event) || !$account || !$template) {
+            return null;
+        }
+        return $this->record([
+            'merchant_id' => $merchantId, 'wa_account_id' => $account->id, 'order_id' => $order->id, 'direction' => 'outbound',
+            'event' => $event, 'type' => 'template', 'template_name' => $template->name, 'wa_id' => PhoneNumber::toWaId($order->customer_phone),
+            'status' => 'skipped', 'error_message' => $reason,
+        ]);
+    }
+
     public function notify(DeliveryOrder $order, string $event, array $extra = []): ?WaMessage
     {
         if ($order->delivery_type === 'hontal_kirim') {
@@ -53,15 +87,27 @@ class OrderNotifier
         return $message;
     }
 
+    /** A failed delivery alerts the admins on every channel switched on (WhatsApp, web push, email, in-app). */
     private function alertAdmin(DeliveryOrder $order, TenantWaSetting $settings, WaAccount $account): void
     {
+        $variables = $this->variables($order, $settings, [], true);
         $template = WaTemplate::forEvent((int) $order->merchant_id, 'failed_admin');
         $to = PhoneNumber::toWaId($settings->admin_wa_number);
+        $whatsapp = null;
         if ($template && $to) {
             // The shop's own number cannot be messaged: logged as skipped with the reason instead
-            $this->queue($order, 'failed_admin', $account, $template, $account->isOwnNumber($to) ? null : $to,
-                $this->variables($order, $settings, [], true), $account->isOwnNumber($to) ? WaAccount::OWN_NUMBER_ERROR : null);
+            $whatsapp = $this->queue($order, 'failed_admin', $account, $template, $account->isOwnNumber($to) ? null : $to,
+                $variables, $account->isOwnNumber($to) ? WaAccount::OWN_NUMBER_ERROR : null);
         }
+
+        app(AdminAlerts::class)->send(
+            (int) $order->merchant_id, 'failed_delivery', "Pengiriman gagal: {$order->order_number}",
+            'Kurir ' . ($variables['driver_name'] ?: '-') . ': ' . ($variables['failure_detail'] ?: '-')
+                . '. Pelanggan: ' . $order->customer_name . ' (' . ($order->customer_phone ?: '-') . ').',
+            config('whatsapp.dashboard_url') . '/orders?search=' . rawurlencode((string) $order->order_number),
+            ['order_id' => $order->id],
+            $whatsapp,
+        );
     }
 
     /** Logs one message (unique per order + event) and queues it; null when it was already logged. */

@@ -198,7 +198,7 @@ class WhatsAppNotificationTest extends TestCase
     public function test_rate_limits_are_retried_with_growing_waits(): void
     {
         [$merchant, $owner] = $this->merchantWithWhatsApp();
-        $order = $this->orderFor($merchant, ['customer_phone' => '123']); // logs a row without sending
+        $order = $this->orderFor($merchant, ['customer_phone' => '123', 'status' => 'assigned']); // logs a row without sending
         $message = $this->messages()->first() ?? null;
         $this->assertNull($message);
 

@@ -161,7 +161,9 @@ class WhatsAppAssignmentEtaTest extends TestCase
         app(OrderService::class)->transition($order, 'pending', $owner);
         (new NotifyOrderStatus($order->id, 'assigned'))->handle(app(OrderNotifier::class));
 
-        $this->assertSame(0, WaMessage::withoutGlobalScope(MerchantScope::class)->count());
+        $skipped = WaMessage::withoutGlobalScope(MerchantScope::class)->sole(); // logged, never sent
+        $this->assertSame(['assigned', 'skipped', null], [$skipped->event, $skipped->status, $skipped->dedupe_key]);
+        $this->assertStringContainsString('no longer assigned', $skipped->error_message);
     }
 
     public function test_the_notify_job_uses_the_whatsapp_queue_after_commit(): void

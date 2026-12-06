@@ -63,6 +63,26 @@ class WhatsAppClient
         ]), $account);
     }
 
+    /** Coexistence and platform details (is_on_biz_app, platform_type, status), asked apart so a missing field cannot fail the connection check. */
+    public function phoneNumberDetails(WaAccount $account): array
+    {
+        return $this->call(fn (PendingRequest $http) => $http->get($this->url($account->phone_number_id), [
+            'fields' => 'is_on_biz_app,platform_type,status',
+        ]), $account);
+    }
+
+    /** Apps subscribed to the WhatsApp Business Account's webhooks; without one, nothing inbound arrives. */
+    public function subscribedApps(WaAccount $account): array
+    {
+        return $this->call(fn (PendingRequest $http) => $http->get($this->url($account->waba_id . '/subscribed_apps')), $account)['data'] ?? [];
+    }
+
+    /** Subscribes the app that owns the access token to the WhatsApp Business Account's webhooks. */
+    public function subscribeApp(WaAccount $account): bool
+    {
+        return (bool) ($this->call(fn (PendingRequest $http) => $http->post($this->url($account->waba_id . '/subscribed_apps')), $account)['success'] ?? false);
+    }
+
     /** Message templates of the WhatsApp Business account (first 5 pages of 100) */
     public function templates(WaAccount $account): array
     {

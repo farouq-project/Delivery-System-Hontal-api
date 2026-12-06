@@ -6,6 +6,8 @@ use App\Http\Controllers\Controller;
 use App\Models\DeliveryOrder;
 use App\Models\MerchantSetting;
 use App\Models\Scopes\MerchantScope;
+use App\Models\TenantWaSetting;
+use App\Services\WhatsApp\AssignmentEta;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Support\Facades\Cache;
@@ -56,6 +58,30 @@ class TrackingController extends Controller
         $timezone = $order->merchant?->timezone ?? 'Asia/Jakarta';
         [$predictedAt, $predictionSource, $stopsBefore] = $this->computePrediction($order, $settings, $timezone);
 
+        // On the way with a driver: the same estimate as the WhatsApp notifications. Live GPS gives
+        // a clock time; without it, merchants using WhatsApp see the notification's fallback minutes
+        // (counted from the assignment) instead of a precise-looking time. The last GPS time shows
+        // whether the driver's location is live.
+        $etaMinutes = null;
+        $locationAt = null;
+        $locationLive = null;
+        if ($order->driver && in_array($order->status, ['assigned', 'in_progress'], true)) {
+            $locationAt = $order->driver->last_seen;
+            $locationLive = $locationAt !== null && $locationAt->gt(now()->subMinutes((int) config('whatsapp.position_max_age_minutes', 15)));
+            $waSettings = TenantWaSetting::forMerchant((int) $order->merchant_id);
+            $estimate = app(AssignmentEta::class)->estimate($order, $waSettings);
+            if ($estimate !== null) {
+                $predictedAt = CarbonImmutable::now($timezone)->addMinutes(AssignmentEta::roundToFive($estimate));
+                $predictionSource = 'live_gps';
+            } elseif ($waSettings->enabled) {
+                $elapsed = $order->assigned_at ? (int) abs($order->assigned_at->diffInMinutes(now())) : 0;
+                $etaMinutes = AssignmentEta::roundToFive(max(5, ($waSettings->eta_fallback_minutes ?: 60) - $elapsed));
+                $predictedAt = null;
+                $predictionSource = 'fallback';
+            }
+        }
+        $showDriver = $driverName !== null; // the merchant shows the driver's name and location
+
         return response()->json([
             'data' => [
                 'order_number'            => $order->order_number,
@@ -70,6 +96,9 @@ class TrackingController extends Controller
                     : null,
                 'prediction_source'       => $predictionSource,
                 'stops_before'            => $stopsBefore,
+                'eta_minutes'             => $etaMinutes, // fallback estimate when there is no live GPS
+                'driver_location_at'      => $showDriver && $locationAt ? $locationAt->copy()->setTimezone($timezone)->toIso8601String() : null,
+                'driver_location_live'    => $showDriver ? $locationLive : null,
                 'timezone'                => $timezone,
                 // Map coordinates
                 'delivery_latitude'       => $order->delivery_latitude,

@@ -26,6 +26,7 @@ class TenantWaSetting extends Model
         'merchant_id', 'enabled', 'notify_assigned', 'notify_arriving', 'notify_delivered', 'notify_failed',
         'eta_minutes', 'avg_speed_kmh', 'stop_minutes', 'eta_fallback_minutes', 'failure_messages', 'admin_wa_number',
         'auto_reply_enabled', 'auto_reply_keywords', 'auto_reply_text',
+        'alert_in_app', 'alert_push', 'alert_email', 'alert_emails',
     ];
 
     protected $casts = [
@@ -41,6 +42,10 @@ class TenantWaSetting extends Model
         'failure_messages' => 'array',
         'auto_reply_enabled'  => 'boolean',
         'auto_reply_keywords' => 'array',
+        'alert_in_app' => 'boolean',
+        'alert_push'   => 'boolean',
+        'alert_email'  => 'boolean',
+        'alert_emails' => 'array',
     ];
 
     /** The merchant's settings, or unsaved defaults (everything off). Works without a logged-in user. */
@@ -53,6 +58,9 @@ class TenantWaSetting extends Model
                 'avg_speed_kmh' => config('whatsapp.default_speed_kmh', 20),
                 'stop_minutes'  => config('whatsapp.default_stop_minutes', 3),
                 'eta_fallback_minutes' => config('whatsapp.default_eta_fallback_minutes', 60),
+                'alert_in_app' => true,
+                'alert_push'   => true,
+                'alert_email'  => false,
             ]);
     }
 

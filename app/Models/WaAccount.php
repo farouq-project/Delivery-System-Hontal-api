@@ -24,6 +24,7 @@ class WaAccount extends Model
         'merchant_id', 'connection_type', 'phone_number_id', 'waba_id', 'display_phone_number', 'verified_name',
         'access_token', 'token_expires_at', 'app_secret', 'webhook_verify_token', 'status', 'last_error',
         'connected_at', 'last_webhook_at',
+        'is_on_biz_app', 'platform_type', 'number_status', 'webhook_subscribed', 'subscribed_apps', 'subscription_error', 'checked_at',
     ];
 
     protected $hidden = ['access_token', 'app_secret'];
@@ -34,6 +35,10 @@ class WaAccount extends Model
         'token_expires_at' => 'datetime',
         'connected_at'     => 'datetime',
         'last_webhook_at'  => 'datetime',
+        'is_on_biz_app'    => 'boolean',
+        'webhook_subscribed' => 'boolean',
+        'subscribed_apps'  => 'array',
+        'checked_at'       => 'datetime',
     ];
 
     /** The merchant's connected number, if any. Works without a logged-in user. */

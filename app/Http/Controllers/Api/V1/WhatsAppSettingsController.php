@@ -12,6 +12,8 @@ use App\Models\WaAccount;
 use App\Models\WaConversation;
 use App\Models\WaMessage;
 use App\Models\WaTemplate;
+use App\Services\Alerts\AdminAlerts;
+use App\Services\Alerts\WebPush;
 use App\Services\WhatsApp\FailureReasons;
 use App\Services\WhatsApp\PhoneNumber;
 use App\Services\WhatsApp\TemplateMessage;
@@ -58,7 +60,18 @@ class WhatsAppSettingsController extends Controller
             'auto_reply_keywords'   => 'sometimes|nullable|array|max:30',
             'auto_reply_keywords.*' => 'nullable|string|max:50',
             'auto_reply_text'       => 'sometimes|nullable|string|max:1000',
+            'alert_in_app'   => 'sometimes|boolean',
+            'alert_push'     => 'sometimes|boolean',
+            'alert_email'    => 'sometimes|boolean',
+            'alert_emails'   => 'sometimes|nullable|array|max:5',
+            'alert_emails.*' => 'nullable|email:rfc|max:190',
         ]);
+        if (array_key_exists('alert_emails', $data)) {
+            $data['alert_emails'] = collect($data['alert_emails'] ?? [])->map(fn ($e) => mb_strtolower(trim((string) $e)))->filter()->unique()->values()->all() ?: null;
+        }
+        if (!empty($data['alert_email']) && empty($data['alert_emails'] ?? TenantWaSetting::forMerchant($merchantId)->alert_emails)) {
+            return response()->json(['message' => 'Add at least one email address for email alerts.', 'errors' => ['alert_emails' => ['Add at least one email address.']]], 422);
+        }
         if (array_key_exists('auto_reply_keywords', $data)) {
             $keywords = collect($data['auto_reply_keywords'] ?? [])->map(fn ($k) => mb_strtolower(trim((string) $k)))->filter()->unique()->values()->all();
             $data['auto_reply_keywords'] = $keywords && $keywords !== TenantWaSetting::DEFAULT_KEYWORDS ? $keywords : null; // null = defaults
@@ -275,8 +288,11 @@ class WhatsAppSettingsController extends Controller
             ->keyBy('id');
         $chats = WaConversation::where('merchant_id', $merchantId)->whereIn('id', $questions->pluck('wa_conversation_id'))->get()->keyBy('id');
         $customers = Customer::where('merchant_id', $merchantId)->whereIn('id', $chats->pluck('customer_id')->filter())->pluck('customer_name', 'id');
+        $appReplies = WaMessage::where('merchant_id', $merchantId)->whereIn('wa_conversation_id', $chats->keys())
+            ->where('event', 'app_reply')->orderBy('id')->get(['wa_conversation_id', 'body', 'created_at'])
+            ->keyBy('wa_conversation_id'); // keyBy keeps the latest per chat
 
-        $data = $questions->groupBy('wa_conversation_id')->map(function ($asked, $chatId) use ($chats, $customers, $alerts) {
+        $data = $questions->groupBy('wa_conversation_id')->map(function ($asked, $chatId) use ($chats, $customers, $alerts, $appReplies) {
             $chat = $chats[$chatId];
             return [
                 'id' => $chat->id, 'wa_id' => $chat->wa_id, 'profile_name' => $chat->profile_name,
@@ -288,6 +304,7 @@ class WhatsAppSettingsController extends Controller
                         : null,
                 ])->values(),
                 'latest_at' => $asked->last()->created_at,
+                'last_app_reply' => isset($appReplies[$chatId]) ? ['body' => $appReplies[$chatId]->body, 'at' => $appReplies[$chatId]->created_at] : null,
             ];
         })->sortByDesc('latest_at')->values();
 
@@ -346,6 +363,12 @@ class WhatsAppSettingsController extends Controller
         return WaAccount::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->latest('id')->first();
     }
 
+    /**
+     * "Save and check": the number and token work; whether the number is also used in the
+     * WhatsApp Business app (coexistence); and whether an app is subscribed to the WhatsApp
+     * Business Account's webhooks, subscribing the token's app when none is (without it no
+     * inbound message or status reaches us).
+     */
     private function checkConnection(WaAccount $account): void
     {
         try {
@@ -356,8 +379,41 @@ class WhatsAppSettingsController extends Controller
                 'status' => 'active', 'last_error' => null, 'connected_at' => $account->connected_at ?? now(),
             ]);
         } catch (WhatsAppApiException $e) {
-            $account->update(['status' => 'error', 'last_error' => $e->getMessage()]);
+            $account->update(['status' => 'error', 'last_error' => $e->getMessage(), 'checked_at' => now()]);
+            return;
         }
+
+        try {
+            $details = $this->client->phoneNumberDetails($account);
+            $account->update([
+                'is_on_biz_app' => isset($details['is_on_biz_app']) ? (bool) $details['is_on_biz_app'] : null,
+                'platform_type' => $details['platform_type'] ?? null,
+                'number_status' => $details['status'] ?? null,
+            ]);
+        } catch (WhatsAppApiException) {
+            // optional details; the connection itself is fine
+        }
+
+        $subscription = ['webhook_subscribed' => null, 'subscribed_apps' => null, 'subscription_error' => null];
+        if (!$account->waba_id) {
+            $subscription['subscription_error'] = 'Add the WhatsApp Business Account ID to check the webhook subscription.';
+        } else {
+            try {
+                $apps = $this->client->subscribedApps($account);
+                if (!$apps) {
+                    $this->client->subscribeApp($account);
+                    $apps = $this->client->subscribedApps($account);
+                }
+                $subscription = [
+                    'webhook_subscribed' => count($apps) > 0,
+                    'subscribed_apps' => collect($apps)->map(fn ($a) => $a['whatsapp_business_api_data']['name'] ?? $a['whatsapp_business_api_data']['id'] ?? 'app')->values()->all(),
+                    'subscription_error' => null,
+                ];
+            } catch (WhatsAppApiException $e) {
+                $subscription['subscription_error'] = $e->getMessage();
+            }
+        }
+        $account->update($subscription + ['checked_at' => now()]);
     }
 
     private function overview(int $merchantId): array
@@ -367,7 +423,14 @@ class WhatsAppSettingsController extends Controller
         return [
             'settings' => $settings->only(['enabled', 'notify_assigned', 'notify_arriving', 'notify_delivered', 'notify_failed', 'eta_minutes', 'avg_speed_kmh',
                                            'stop_minutes', 'eta_fallback_minutes', 'failure_messages', 'admin_wa_number',
-                                           'auto_reply_enabled', 'auto_reply_keywords', 'auto_reply_text']),
+                                           'auto_reply_enabled', 'auto_reply_keywords', 'auto_reply_text',
+                                           'alert_in_app', 'alert_push', 'alert_email', 'alert_emails']),
+            'alert_channels' => [
+                'push_configured'  => WebPush::configured(),
+                'email_configured' => AdminAlerts::emailConfigured(),
+                'push_devices'     => \App\Models\PushSubscription::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->count(),
+                'recipients'       => app(AdminAlerts::class)->recipients($merchantId)->count(),
+            ],
             'auto_reply_defaults' => ['keywords' => TenantWaSetting::DEFAULT_KEYWORDS, 'text' => TenantWaSetting::DEFAULT_REPLY],
             'attention_count' => $this->openQuestions($merchantId)->distinct()->count('wa_conversation_id'),
             'admin_number_is_business' => (bool) $account?->isOwnNumber(PhoneNumber::toWaId($settings->admin_wa_number)),
@@ -377,6 +440,9 @@ class WhatsAppSettingsController extends Controller
                 'waba_id' => $account->waba_id, 'display_phone_number' => $account->display_phone_number, 'verified_name' => $account->verified_name,
                 'status' => $account->status, 'last_error' => $account->last_error, 'has_access_token' => (bool) $account->access_token,
                 'has_app_secret' => (bool) $account->app_secret, 'connected_at' => $account->connected_at, 'last_webhook_at' => $account->last_webhook_at,
+                'is_on_biz_app' => $account->is_on_biz_app, 'platform_type' => $account->platform_type, 'number_status' => $account->number_status,
+                'webhook_subscribed' => $account->webhook_subscribed, 'subscribed_apps' => $account->subscribed_apps,
+                'subscription_error' => $account->subscription_error, 'checked_at' => $account->checked_at,
             ] : null,
             'webhook' => [
                 'url'                     => rtrim(config('app.url'), '/') . '/api/webhooks/whatsapp',
