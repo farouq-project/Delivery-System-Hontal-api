@@ -687,6 +687,16 @@ class WhatsAppIntakeTest extends TestCase
             ->putJson('/api/v1/whatsapp/settings', ['intake_enabled' => false])->assertForbidden(); // settings stay owner-only
     }
 
+    public function test_the_chat_orders_menu_appears_only_where_the_bot_is_on(): void
+    {
+        [$on, $ownerOn] = $this->shop();
+        [, $ownerOff] = $this->merchantWithWhatsApp([], '3333', 'secret-c');
+        $this->actingAs($ownerOn)->getJson('/api/v1/features')->assertJsonPath('data.chat_orders', true);
+        $this->actingAs($ownerOff)->getJson('/api/v1/features')->assertJsonPath('data.chat_orders', false);
+        $this->actingAs(User::factory()->create(['role' => 'kasir', 'merchant_id' => $on->id]))
+            ->getJson('/api/v1/whatsapp/intakes')->assertForbidden(); // the cashier role does not handle chat orders
+    }
+
     private function later(int $minutes): void
     {
         $this->travel($minutes)->minutes();

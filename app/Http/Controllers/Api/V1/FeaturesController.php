@@ -20,6 +20,8 @@ class FeaturesController extends Controller
         $operational = [
             'pos'       => $merchantId ? $this->features->isEnabled($merchantId, 'pos') : false,
             'inventory' => $merchantId ? $this->features->isEnabled($merchantId, 'inventory') : false,
+            // Order via WhatsApp chat (WhatsApp settings), for the "Chat orders" page
+            'chat_orders' => $merchantId ? \App\Models\TenantWaSetting::forMerchant((int) $merchantId)->intakes() : false,
         ];
 
         if (in_array($user->role, ['super_admin', 'developer'])) {
