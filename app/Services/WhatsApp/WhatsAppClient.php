@@ -29,6 +29,54 @@ class WhatsAppClient
                 'text' => ['preview_url' => $previewUrl, 'body' => $body]];
     }
 
+    /** Text with up to 3 reply buttons ([id => title], titles at most 20 characters) — inside the 24-hour window */
+    public static function buttonsPayload(string $to, string $body, array $buttons): array
+    {
+        $list = [];
+        foreach (array_slice($buttons, 0, 3, true) as $id => $title) {
+            $list[] = ['type' => 'reply', 'reply' => ['id' => (string) $id, 'title' => mb_substr($title, 0, 20)]];
+        }
+        return ['messaging_product' => 'whatsapp', 'recipient_type' => 'individual', 'to' => $to, 'type' => 'interactive',
+                'interactive' => ['type' => 'button', 'body' => ['text' => mb_substr($body, 0, 1024)], 'action' => ['buttons' => $list]]];
+    }
+
+    /** Asks the customer to share a location, with WhatsApp's own "Send location" button */
+    public static function locationRequestPayload(string $to, string $body): array
+    {
+        return ['messaging_product' => 'whatsapp', 'recipient_type' => 'individual', 'to' => $to, 'type' => 'interactive',
+                'interactive' => ['type' => 'location_request_message', 'body' => ['text' => mb_substr($body, 0, 1024)], 'action' => ['name' => 'send_location']]];
+    }
+
+    /** A map pin */
+    public static function locationPayload(string $to, float $latitude, float $longitude, ?string $name = null, ?string $address = null): array
+    {
+        return ['messaging_product' => 'whatsapp', 'recipient_type' => 'individual', 'to' => $to, 'type' => 'location',
+                'location' => array_filter(['latitude' => $latitude, 'longitude' => $longitude, 'name' => $name, 'address' => $address], fn ($v) => $v !== null)];
+    }
+
+    /**
+     * Downloads a media file the customer sent (its URL is valid for a few minutes).
+     *
+     * @return array{body: string, mime: string}
+     * @throws WhatsAppApiException
+     */
+    public function downloadMedia(WaAccount $account, string $mediaId): array
+    {
+        $meta = $this->call(fn (PendingRequest $http) => $http->get($this->url($mediaId)), $account);
+        if (empty($meta['url'])) {
+            throw new WhatsAppApiException('WhatsApp returned no media URL.');
+        }
+        try {
+            $file = Http::withToken($account->access_token)->timeout(config('whatsapp.timeout', 15) * 2)->get($meta['url']);
+        } catch (ConnectionException $e) {
+            throw new WhatsAppApiException('Could not download the media: ' . $e->getMessage(), null, 0, true);
+        }
+        if ($file->failed()) {
+            throw WhatsAppApiException::fromResponse($file->status(), $file->json());
+        }
+        return ['body' => $file->body(), 'mime' => (string) ($meta['mime_type'] ?? $file->header('Content-Type'))];
+    }
+
     public function sendTemplate(WaAccount $account, string $to, string $name, string $language, array $components = []): array
     {
         return $this->send($account, self::templatePayload($to, $name, $language, $components));

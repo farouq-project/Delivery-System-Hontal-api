@@ -28,7 +28,13 @@ class TenantWaSetting extends Model
         'auto_reply_enabled', 'auto_reply_keywords', 'auto_reply_text',
         'alert_in_app', 'alert_push', 'alert_email', 'alert_emails',
         'unanswered_alert_enabled', 'unanswered_minutes', 'quiet_hours_enabled', 'quiet_start', 'quiet_end',
+        'intake_enabled', 'intake_keywords_enabled', 'intake_keywords', 'intake_ai_budget_usd',
+        'intake_cod_enabled', 'intake_transfer_enabled', 'intake_bank_details',
+        'payment_gateway_enabled', 'payment_gateway', 'payment_gateway_server_key', 'payment_gateway_client_key', 'payment_gateway_sandbox',
     ];
+
+    /** The gateway's server key is a secret: encrypted at rest and never sent to the browser */
+    protected $hidden = ['payment_gateway_server_key'];
 
     protected $casts = [
         'enabled'          => 'boolean',
@@ -50,6 +56,15 @@ class TenantWaSetting extends Model
         'unanswered_alert_enabled' => 'boolean',
         'unanswered_minutes'       => 'integer',
         'quiet_hours_enabled'      => 'boolean',
+        'intake_enabled'           => 'boolean',
+        'intake_keywords_enabled'  => 'boolean',
+        'intake_keywords'          => 'array',
+        'intake_ai_budget_usd'     => 'float',
+        'intake_cod_enabled'       => 'boolean',
+        'intake_transfer_enabled'  => 'boolean',
+        'payment_gateway_enabled'  => 'boolean',
+        'payment_gateway_server_key' => 'encrypted',
+        'payment_gateway_sandbox'  => 'boolean',
     ];
 
     /** The merchant's settings, or unsaved defaults (everything off). Works without a logged-in user. */
@@ -68,6 +83,13 @@ class TenantWaSetting extends Model
                 'unanswered_alert_enabled' => true,
                 'unanswered_minutes'       => 10,
                 'quiet_hours_enabled'      => false,
+                'intake_enabled'           => false,
+                'intake_keywords_enabled'  => false,
+                'intake_ai_budget_usd'     => config('intake.default_budget_usd', 2.0),
+                'intake_cod_enabled'       => true,
+                'intake_transfer_enabled'  => false,
+                'payment_gateway_enabled'  => false,
+                'payment_gateway_sandbox'  => true,
             ]);
     }
 
@@ -90,6 +112,28 @@ class TenantWaSetting extends Model
     public function replyText(): string
     {
         return $this->auto_reply_text ?: self::DEFAULT_REPLY;
+    }
+
+    /** Order via chat also needs the master switch */
+    public function intakes(): bool
+    {
+        return $this->enabled && $this->intake_enabled;
+    }
+
+    /** Customer words that may start an intake (only with the keyword switch on) */
+    public function intakeKeywords(): array
+    {
+        return $this->intake_keywords ?: config('intake.default_keywords', []);
+    }
+
+    /** Payment methods the bot offers, in this order: cod | transfer | gateway (cash on delivery when none is usable) */
+    public function intakePaymentMethods(): array
+    {
+        return array_values(array_filter([
+            $this->intake_cod_enabled ? 'cod' : null,
+            $this->intake_transfer_enabled && trim((string) $this->intake_bank_details) !== '' ? 'transfer' : null,
+            $this->payment_gateway_enabled && $this->payment_gateway && $this->payment_gateway_server_key ? 'gateway' : null,
+        ])) ?: ['cod'];
     }
 
     public function merchant()

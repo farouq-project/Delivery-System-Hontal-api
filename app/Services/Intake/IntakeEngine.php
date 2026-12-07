@@ -1,0 +1,1292 @@
+<?php
+
+namespace App\Services\Intake;
+
+use App\Jobs\IntakeSilenceCheck;
+use App\Models\AiUsageLog;
+use App\Models\Customer;
+use App\Models\DeliveryOrder;
+use App\Models\Merchant;
+use App\Models\MerchantSubscription;
+use App\Models\Scopes\MerchantScope;
+use App\Models\TenantWaSetting;
+use App\Models\User;
+use App\Models\WaAccount;
+use App\Models\WaConversation;
+use App\Models\WaIntake;
+use App\Models\WaMessage;
+use App\Services\Alerts\AdminAlerts;
+use App\Services\Intake\Ai\AiException;
+use App\Services\Intake\Ai\Extraction;
+use App\Services\Intake\Ai\OrderExtractor;
+use App\Services\Intake\Ai\Usage;
+use App\Services\Payments\PaymentGateways;
+use App\Services\WhatsApp\PhoneNumber;
+use App\Services\WhatsApp\TrackingAutoReply;
+use App\Services\WhatsApp\UnansweredWatcher;
+use App\Services\WhatsApp\WhatsAppClient;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Str;
+
+/**
+ * Order via WhatsApp chat. The bot collects products and quantities, the delivery location,
+ * the name (new customers), the payment method and the day, then sends a summary to confirm.
+ *
+ * - Starts from the "Start order" button in Hontal, "#order" inside an admin's message from the
+ *   WhatsApp Business app, or (separate switch, default off) the customer's own words.
+ * - The AI only reads the chat; every reply is a fixed text, every price comes from the
+ *   merchant's catalogue. Items without a price, and locations outside the delivery radius,
+ *   wait for an admin (alerted) before the bot goes on.
+ * - Coordinates are proposed to the customer first and saved only once confirmed.
+ * - Any other reply from the WhatsApp Business app pauses the bot ("#bot" resumes, "#stop"
+ *   cancels); so do a customer asking for a person, the same question unanswered after
+ *   max_retries repeats, an AI failure and the monthly AI budget — each with an admin alert.
+ * - Cash on delivery creates the order at once; a transfer waits for the payment-proof photo
+ *   and an admin marking it paid; an online payment waits for the gateway's notification.
+ * - The order is an ordinary order: notifications, tracking and alerts work as for any other.
+ */
+class IntakeEngine
+{
+    /** What the bot is waiting for => how the model is told */
+    private const QUESTIONS = [
+        'items' => 'What would you like to order, and how many?', 'quantity' => 'How many of that product?',
+        'location' => 'Please share the delivery location or type the address.', 'location_confirm' => 'Is this location right? (yes/no)',
+        'saved_address' => 'Deliver to your usual address? (yes/no)', 'name' => 'Whose name is the order under?',
+        'payment' => 'How would you like to pay?', 'confirm' => 'Is this order summary right? (yes/no)',
+        'change' => 'What would you like to change?', 'payment_proof' => 'Please send the transfer proof photo.',
+    ];
+
+    private const HANDOVER_REASONS = [
+        'customer_asked' => 'pelanggan minta dibantu admin', 'ai_error' => 'bot gagal membaca pesan (AI tidak bisa dihubungi)',
+        'budget' => 'batas biaya AI bulan ini sudah tercapai', 'payment_link_failed' => 'link pembayaran online gagal dibuat',
+        'window_closed' => 'jendela 24 jam WhatsApp sudah tertutup',
+    ];
+
+    // State of one processing run
+    private bool $heard = false;    // the customer said something
+    private bool $changed = false;  // the order details changed
+    private bool $chatty = false;   // ...only small talk
+    private bool $quiet = false;    // nothing to ask back (e.g. a tracking question was answered)
+    private bool $said = false;     // the bot already sent something
+    private ?string $asked = null;  // the question already asked in this run
+    private ?string $prefix = null; // the greeting, put in front of the first message
+    private int $firstNew = PHP_INT_MAX; // the first new customer message of this run
+
+    /** @var array<int, IntakeCatalogue> */
+    private array $catalogues = [];
+
+    public function __construct(
+        private readonly OrderExtractor $ai,
+        private readonly IntakeLocation $location,
+        private readonly IntakeMessenger $send,
+        private readonly AdminAlerts $alerts,
+        private readonly WhatsAppClient $client,
+    ) {}
+
+    // ───────────────────────────── Starting ─────────────────────────────
+
+    /**
+     * Opens an intake in the chat. The customer's messages of the last lookback minutes are read
+     * first (with $fromMessageId: from that message on). Call process() afterwards.
+     *
+     * @throws IntakeException
+     */
+    public function start(WaConversation $conversation, string $source, ?User $by = null, ?int $fromMessageId = null): WaIntake
+    {
+        $merchantId = (int) $conversation->merchant_id;
+        $settings = TenantWaSetting::forMerchant($merchantId);
+        $account = WaAccount::withoutGlobalScope(MerchantScope::class)->find($conversation->wa_account_id);
+        if (!$settings->intakes()) {
+            throw new IntakeException('Order via chat is switched off for this merchant.');
+        }
+        if (!$account || $account->status !== 'active') {
+            throw new IntakeException('The WhatsApp number is not connected.');
+        }
+        if ($conversation->wa_id === PhoneNumber::toWaId($settings->admin_wa_number) || $account->isOwnNumber($conversation->wa_id)) {
+            throw new IntakeException('This chat is the admin number, not a customer.');
+        }
+        if (!$conversation->windowOpen()) {
+            throw new IntakeException('The customer has not written in the last 24 hours, so WhatsApp does not allow the bot to message them first.');
+        }
+
+        return DB::transaction(function () use ($conversation, $source, $by, $fromMessageId, $merchantId, $account) {
+            $active = WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)
+                ->whereNotIn('status', WaIntake::CLOSED)->lockForUpdate()->latest('id')->first();
+            if ($active?->isOpen()) {
+                throw new IntakeException('The bot is already taking an order in this chat.');
+            }
+            $active?->update(['status' => 'cancelled', 'closed_at' => now()]); // a handed-over one is replaced
+
+            $inbound = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)->where('direction', 'inbound');
+            if ($fromMessageId) {
+                $from = $fromMessageId;
+            } else {
+                $since = now()->subMinutes((int) config('intake.lookback_minutes', 120));
+                $lastClosed = WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)->max('closed_at');
+                if ($lastClosed && Carbon::parse($lastClosed)->gt($since)) {
+                    $since = Carbon::parse($lastClosed);
+                }
+                $from = (clone $inbound)->where('created_at', '>=', $since)->min('id');
+            }
+            $customer = $conversation->customer_id ? Customer::withoutGlobalScope(MerchantScope::class)->find($conversation->customer_id) : null;
+
+            return WaIntake::create([
+                'ulid' => (string) Str::ulid(), 'merchant_id' => $merchantId, 'wa_account_id' => $account->id,
+                'wa_conversation_id' => $conversation->id, 'customer_id' => $customer?->id, 'wa_id' => $conversation->wa_id,
+                'status' => 'collecting', 'started_by' => $source, 'started_by_user_id' => $by?->id,
+                'customer_name' => $customer?->customer_name, 'salutation' => 'kak', 'items' => [], 'retries' => [],
+                'last_processed_message_id' => $from ? $from - 1 : (int) (clone $inbound)->max('id'),
+            ]);
+        });
+    }
+
+    /** The customer's own words may start an intake (keyword switch on): the model decides */
+    public function keywordCandidate(int $messageId): void
+    {
+        $this->fresh();
+        $message = WaMessage::withoutGlobalScope(MerchantScope::class)->find($messageId);
+        $conversation = $message ? WaConversation::withoutGlobalScope(MerchantScope::class)->find($message->wa_conversation_id) : null;
+        if (!$message || !$conversation || !Cache::add("wa-intake-keyword:{$messageId}", 1, now()->addDay())) {
+            return; // each message is classified once
+        }
+        $settings = TenantWaSetting::forMerchant((int) $message->merchant_id);
+        if (!$settings->intakes() || !$settings->intake_keywords_enabled || WaIntake::activeFor($conversation->id)) {
+            return;
+        }
+        if ($this->overBudget((int) $message->merchant_id)) {
+            return;
+        }
+        [$provider, $model] = $this->ai->name();
+        try {
+            $x = $this->ai->extract($this->input((int) $message->merchant_id, null, collect(), [(string) $message->body]));
+        } catch (AiException $e) {
+            $this->logUsage((int) $message->merchant_id, null, $e->usage, $provider, $model, 'classify', $e->getMessage());
+            return;
+        }
+        $log = $this->logUsage((int) $message->merchant_id, null, $x->usage, $provider, $model, 'classify');
+        if ($x->intent !== 'order') {
+            return;
+        }
+        try {
+            $intake = $this->start($conversation, 'keyword', null, $message->id);
+        } catch (IntakeException) {
+            return;
+        }
+        $log->update(['wa_intake_id' => $intake->id]);
+        $this->count($intake, $x->usage);
+        $this->process($intake->id);
+    }
+
+    // ───────────────────────────── Processing ─────────────────────────────
+
+    /**
+     * Reads the customer's new messages and answers. One run at a time per intake. Without new
+     * messages a run does nothing, except the first (the greeting) or a $nudge after an admin
+     * action (resume, price set, area approved), which asks the next question.
+     */
+    public function process(int $intakeId, bool $nudge = false): void
+    {
+        $lock = Cache::lock("wa-intake:{$intakeId}", 180);
+        try {
+            $lock->block(90);
+        } catch (\Throwable) {
+            return; // another run holds it and will read the new messages too
+        }
+        try {
+            $this->run($intakeId, $nudge);
+        } finally {
+            $lock->release();
+        }
+    }
+
+    private function run(int $intakeId, bool $nudge): void
+    {
+        $intake = WaIntake::withoutGlobalScope(MerchantScope::class)->find($intakeId);
+        if (!$intake || !$intake->isOpen()) {
+            return;
+        }
+        if (!TenantWaSetting::forMerchant((int) $intake->merchant_id)->intakes()) {
+            $intake->update(['status' => 'handed_over', 'handover_reason' => 'switched_off', 'pending_question' => null]);
+            return;
+        }
+        $this->fresh();
+        $this->prefix = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $intake->id)->where('event', 'intake_bot')->exists()
+            ? null : $this->replies($intake)->hello();
+
+        $messages = WaMessage::withoutGlobalScope(MerchantScope::class)
+            ->where('wa_conversation_id', $intake->wa_conversation_id)->where('direction', 'inbound')
+            ->where('id', '>', (int) $intake->last_processed_message_id)->orderBy('id')->get();
+        if ($messages->isEmpty() && $this->prefix === null && !$nudge) {
+            return; // nothing new (e.g. a second run for the same webhook)
+        }
+        $this->firstNew = (int) ($messages->min('id') ?? PHP_INT_MAX);
+        if ($messages->isNotEmpty()) {
+            WaMessage::withoutGlobalScope(MerchantScope::class)->whereIn('id', $messages->pluck('id'))->update(['wa_intake_id' => $intake->id]);
+            $intake->update(['last_processed_message_id' => $messages->max('id'), 'last_customer_message_at' => $messages->last()->created_at ?? now()]);
+            $this->read($intake, $messages);
+        }
+        if ($intake->isOpen()) {
+            $this->advance($intake);
+        }
+        if ($this->prefix !== null && $intake->isOpen()) {
+            $this->say($intake, $this->prefix); // the greeting, when nothing else was said
+        }
+        $this->waitForCustomer($intake);
+    }
+
+    /** @param Collection<int, WaMessage> $messages */
+    private function read(WaIntake $intake, Collection $messages): void
+    {
+        $texts = [];
+        $last = null;
+        $flush = function () use (&$texts, &$last, $intake) {
+            if ($texts) {
+                $this->text($intake, implode("\n", $texts), $last);
+                $texts = [];
+            }
+        };
+        foreach ($messages as $m) {
+            if (!$intake->isOpen()) {
+                return;
+            }
+            $payload = $m->payload ?? [];
+            switch ($m->type) {
+                case 'text':
+                    $texts[] = (string) $m->body;
+                    $last = $m;
+                    break;
+                case 'button': // a template's quick-reply button
+                    $texts[] = (string) ($payload['button']['text'] ?? $m->body);
+                    $last = $m;
+                    break;
+                case 'interactive':
+                    $flush();
+                    $this->button($intake, $payload['interactive'] ?? []);
+                    break;
+                case 'location':
+                    $flush();
+                    $this->heard = true;
+                    $loc = $payload['location'] ?? [];
+                    if (isset($loc['latitude'], $loc['longitude'])) {
+                        $this->candidate($intake, (float) $loc['latitude'], (float) $loc['longitude'], 'sharelock', $loc['address'] ?? $loc['name'] ?? null);
+                    }
+                    break;
+                case 'image':
+                case 'document':
+                    $flush();
+                    $this->media($intake, $m, $payload);
+                    break;
+                case 'audio':
+                case 'voice':
+                    $flush();
+                    $this->heard = true;
+                    $this->say($intake, $this->replies($intake)->voiceNote());
+                    $this->quiet = true;
+                    break;
+                default:
+                    break; // stickers, reactions
+            }
+        }
+        $flush();
+    }
+
+    private function text(WaIntake $intake, string $text, ?WaMessage $last): void
+    {
+        $this->heard = true;
+        $text = trim($text);
+        if ($text === '') {
+            return;
+        }
+        if ($link = $this->location->fromMapsLink($text)) {
+            $this->candidate($intake, $link['latitude'], $link['longitude'], 'maps_link', null);
+            $text = trim(str_replace($link['url'], '', $text));
+            if ($text === '' || QuickReply::yesNo($text) !== null) {
+                return;
+            }
+        }
+        if (in_array($intake->pending_question, ['confirm', 'location_confirm', 'saved_address'], true) && ($yes = QuickReply::yesNo($text)) !== null) {
+            $this->answer($intake, $yes);
+            return;
+        }
+        if ($intake->status === 'payment_review') {
+            return; // waits for the admin; advance() says so
+        }
+        $x = $this->extract($intake, [$text]);
+        if ($x) {
+            $this->apply($intake, $x, $last, $text);
+        }
+    }
+
+    private function apply(WaIntake $intake, Extraction $x, ?WaMessage $last, string $text): void
+    {
+        // Used for the rest of the chat. Back to "kak" only when asked in so many words: customers
+        // call the shop "kak" all the time, which must not undo a "panggil bu aja".
+        if ($x->salutation && $x->salutation !== $intake->salutation
+            && ($x->salutation !== 'kak' || preg_match('/\b(panggil|sebut)\w*\b/iu', $text))) {
+            $intake->update(['salutation' => $x->salutation]);
+        }
+        if ($x->asksIfBot) {
+            $this->say($intake, $this->replies($intake)->botDisclosure());
+        }
+        if ($x->wantsHuman) {
+            $this->handover($intake, 'customer_asked');
+            return;
+        }
+        switch ($x->intent) {
+            case 'cancel':
+                $this->cancel($intake, true);
+                return;
+            case 'tracking':
+                $this->tracking($intake, $last);
+                if (!$x->items && !$x->addressText) {
+                    $this->quiet = true;
+                    return;
+                }
+                break;
+            case 'question':
+                $this->say($intake, $this->replies($intake)->forwardQuestion());
+                $this->alert($intake, 'intake_question', 'Pertanyaan pelanggan perlu dibalas', '"' . Str::limit((string) $last?->body, 200) . '" (bot tetap melanjutkan pesanan)');
+                break;
+            case 'smalltalk':
+                $this->chatty = true;
+                break;
+        }
+
+        $changed = $this->applyFields($intake, $x);
+        $yesNo = in_array($intake->pending_question, ['confirm', 'location_confirm', 'saved_address'], true);
+        if ($x->intent === 'confirm' && $yesNo && !$changed) {
+            $this->answer($intake, true);
+        } elseif ($x->intent === 'reject' && $yesNo && !$changed) {
+            $this->answer($intake, false);
+        }
+    }
+
+    /** Applies what the model read; true when the order itself changed (not just notes) */
+    private function applyFields(WaIntake $intake, Extraction $x): bool
+    {
+        $changed = false;
+        if ($x->items || ($x->replaceItems && $intake->items)) {
+            $changed = $this->applyItems($intake, $x->items, $x->replaceItems);
+        }
+        if ($x->customerName && $x->customerName !== $intake->customer_name) {
+            $intake->update(['customer_name' => Str::limit($x->customerName, 100, '')]);
+            $changed = true;
+        }
+        if ($x->addressText) {
+            $this->typedAddress($intake, $x->addressText);
+            $changed = true;
+        }
+        $tz = $this->tz($intake);
+        if ($x->deliveryDate && IntakeSchedule::acceptable($x->deliveryDate, $tz) && $x->deliveryDate !== $intake->delivery_date?->format('Y-m-d')) {
+            $intake->update(['delivery_date' => $x->deliveryDate, 'delivery_date_requested' => true]);
+            $changed = true;
+        }
+        if ($x->paymentMethod) {
+            $method = $x->paymentMethod === 'qris' ? 'gateway' : $x->paymentMethod;
+            $methods = TenantWaSetting::forMerchant((int) $intake->merchant_id)->intakePaymentMethods();
+            if (!in_array($method, $methods, true)) {
+                $this->say($intake, $this->replies($intake)->paymentNotAvailable($methods));
+            } elseif ($method !== $intake->payment_method) {
+                $intake->update(['payment_method' => $method]);
+                $changed = true;
+            }
+        }
+        if ($x->notes && !str_contains(mb_strtolower((string) $intake->notes), mb_strtolower($x->notes))) {
+            $intake->update(['notes' => Str::limit(trim(($intake->notes ? $intake->notes . '; ' : '') . $x->notes), 500, '')]);
+        }
+        if ($changed) {
+            $this->changed = true;
+        }
+        return $changed;
+    }
+
+    private function applyItems(WaIntake $intake, array $items, bool $replace): bool
+    {
+        $catalogue = $this->catalogue($intake);
+        $list = $replace ? [] : array_values($intake->items ?? []);
+        $changed = $replace && !empty($intake->items);
+
+        foreach ($items as $it) {
+            $entry = $catalogue->find($it['catalogue_id']); // an id outside the merchant's catalogue counts as unknown
+            $qty = $it['quantity'];
+            if ($qty !== null && ($qty <= 0 || $qty > 1000)) {
+                $qty = null; // asked again
+            }
+            $i = $this->findItem($list, $entry, $it['text']);
+            if ($it['action'] === 'remove') {
+                if ($i !== null) {
+                    array_splice($list, $i, 1);
+                    $changed = true;
+                }
+                continue;
+            }
+            if ($i !== null) {
+                if ($qty !== null && (float) $list[$i]['quantity'] !== $qty) {
+                    $list[$i]['quantity'] = $qty;
+                    $changed = true;
+                }
+                continue;
+            }
+            $priced = $entry && $entry['price'] > 0;
+            $list[] = [
+                'catalogue_id' => $entry['id'] ?? null, 'product_id' => $entry['product_id'] ?? null,
+                'name' => $entry ? $entry['name'] : Str::limit($it['text'], 100, ''), 'text' => Str::limit($it['text'], 100, ''),
+                'unit' => $entry['unit'] ?? $it['unit'], 'quantity' => $qty,
+                'unit_price' => $priced ? $entry['price'] : null, 'price_source' => $priced ? 'catalogue' : null,
+            ];
+            $changed = true;
+        }
+        $intake->update(['items' => array_values($list)]);
+        return $changed;
+    }
+
+    private function findItem(array $list, ?array $entry, string $text): ?int
+    {
+        $norm = fn ($s) => trim(preg_replace('/[^\p{L}\p{N}]+/u', ' ', mb_strtolower((string) $s)));
+        foreach ($list as $i => $item) {
+            if ($entry && $item['catalogue_id'] === $entry['id']) {
+                return $i;
+            }
+            if (!$entry && $item['catalogue_id'] === null) {
+                $a = $norm($item['text'] ?? $item['name']);
+                $b = $norm($text);
+                if ($a === $b || (mb_strlen($b) >= 3 && (str_contains($a, $b) || str_contains($b, $a)))) {
+                    return $i;
+                }
+            }
+        }
+        return null;
+    }
+
+    // ───────────────────────────── Location ─────────────────────────────
+
+    private function typedAddress(WaIntake $intake, string $text): void
+    {
+        $intake->update(['address' => Str::limit($text, 500, '')]);
+        $geo = $this->location->geocode($text, (int) $intake->merchant_id);
+        if ($geo && $geo['precise']) {
+            $this->candidate($intake, $geo['latitude'], $geo['longitude'], 'geocoded', $geo['address']);
+            return;
+        }
+        // Too vague to trust: ask for the pin instead
+        $intake->update(['latitude' => null, 'longitude' => null, 'location_source' => null, 'location_confirmed_at' => null, 'pending_question' => 'location']);
+        $this->send->locationRequest($intake, $this->withPrefix($this->replies($intake)->vagueAddress()));
+        $this->asked = 'location';
+    }
+
+    /** A proposed location: shown back to the customer, saved only when they confirm it */
+    private function candidate(WaIntake $intake, float $lat, float $lng, string $source, ?string $label): void
+    {
+        $this->changed = true;
+        if ($source !== 'geocoded') {
+            $label = $this->location->reverse($lat, $lng) ?? $label ?? sprintf('%.5f, %.5f', $lat, $lng);
+        }
+        $intake->update([
+            'latitude' => $lat, 'longitude' => $lng, 'location_source' => $source, 'location_confirmed_at' => null,
+            'distance_km' => null, 'out_of_area' => false, 'area_approved_at' => null, 'pending_question' => 'location_confirm',
+            'address' => $source === 'geocoded' ? $intake->address : ($intake->address ?: $label),
+        ]);
+        $r = $this->replies($intake);
+        if ($source === 'geocoded') {
+            $this->said = true;
+            $this->send->pin($intake, $lat, $lng, (string) $label);
+            $this->buttons($intake, $r->confirmPin(), ['loc:yes' => 'Sesuai', 'loc:no' => 'Bukan, kirim lokasi']);
+        } else {
+            $this->buttons($intake, $r->confirmShared((string) $label), ['loc:yes' => 'Benar', 'loc:no' => 'Bukan']);
+        }
+        $this->asked = 'location_confirm';
+    }
+
+    private function confirmLocation(WaIntake $intake): void
+    {
+        $area = IntakeLocation::serviceArea((int) $intake->merchant_id, (float) $intake->latitude, (float) $intake->longitude);
+        $intake->update([
+            'location_confirmed_at' => now(), 'distance_km' => $area['km'], 'out_of_area' => !$area['inside'], 'pending_question' => null,
+        ]);
+        $this->changed = true;
+    }
+
+    // ───────────────────────────── Answers ─────────────────────────────
+
+    /** A yes/no to the question the bot is waiting on */
+    private function answer(WaIntake $intake, bool $yes): void
+    {
+        $this->heard = true;
+        $r = $this->replies($intake);
+        switch ($intake->pending_question) {
+            case 'location_confirm':
+                if ($yes && $intake->latitude !== null) {
+                    $this->confirmLocation($intake);
+                } else {
+                    $intake->update(['latitude' => null, 'longitude' => null, 'location_source' => null, 'pending_question' => 'location']);
+                    $this->send->locationRequest($intake, $this->withPrefix($r->askLocation()));
+                    $this->asked = 'location';
+                    $this->changed = true;
+                }
+                return;
+            case 'saved_address':
+                $customer = $this->customer($intake);
+                if ($yes && $customer?->default_latitude) {
+                    $intake->update(['address' => $customer->default_address, 'latitude' => $customer->default_latitude,
+                                     'longitude' => $customer->default_longitude, 'location_source' => 'saved']);
+                    $this->confirmLocation($intake);
+                } else {
+                    $intake->update(['retries' => ['saved_offer' => 'declined'] + ($intake->retries ?? []), 'pending_question' => null]);
+                    $this->changed = true;
+                }
+                return;
+            case 'confirm':
+                if ($yes) {
+                    $this->finalize($intake);
+                } else {
+                    $intake->update(['status' => 'collecting', 'pending_question' => 'change']);
+                    $this->say($intake, $r->askChange());
+                    $this->asked = 'change';
+                }
+                return;
+        }
+    }
+
+    /** A reply button: "<question>:<value>"; a button of an older question is ignored */
+    private function button(WaIntake $intake, array $interactive): void
+    {
+        $this->heard = true;
+        $id = (string) ($interactive['button_reply']['id'] ?? $interactive['list_reply']['id'] ?? '');
+        [$question, $value] = array_pad(explode(':', $id, 2), 2, '');
+        if ($question === 'pay') {
+            $methods = TenantWaSetting::forMerchant((int) $intake->merchant_id)->intakePaymentMethods();
+            if (in_array($value, $methods, true) && in_array($intake->status, ['collecting', 'awaiting_confirmation'], true)) {
+                $intake->update(['payment_method' => $value, 'pending_question' => null]);
+                $this->changed = true;
+            }
+            return;
+        }
+        $expected = ['loc' => 'location_confirm', 'saved' => 'saved_address', 'confirm' => 'confirm'][$question] ?? null;
+        if ($expected !== null && $expected === $intake->pending_question) {
+            $this->answer($intake, $value === 'yes');
+        }
+    }
+
+    private function media(WaIntake $intake, WaMessage $m, array $payload): void
+    {
+        $this->heard = true;
+        if ($intake->status === 'awaiting_payment' && $intake->payment_method === 'transfer') {
+            $this->paymentProof($intake, $m, $payload);
+            return;
+        }
+        if ($intake->status === 'payment_review') {
+            return; // another photo while the admin checks: advance() says it is being checked
+        }
+        $caption = trim((string) ($payload[$m->type]['caption'] ?? ''));
+        if ($caption !== '') {
+            $this->text($intake, $caption, $m);
+            return;
+        }
+        $this->say($intake, $this->replies($intake)->forwardQuestion());
+        $this->alert($intake, 'intake_question', 'Pelanggan mengirim gambar', 'gambar tanpa keterangan di chat pesanan (bot tetap melanjutkan)');
+    }
+
+    private function paymentProof(WaIntake $intake, WaMessage $m, array $payload): void
+    {
+        $path = null;
+        $mediaId = $payload[$m->type]['id'] ?? null;
+        $account = WaAccount::withoutGlobalScope(MerchantScope::class)->find($intake->wa_account_id);
+        if ($mediaId && $account) {
+            try {
+                $file = $this->client->downloadMedia($account, (string) $mediaId);
+                $ext = match (true) {
+                    str_contains($file['mime'], 'png') => 'png', str_contains($file['mime'], 'pdf') => 'pdf',
+                    str_contains($file['mime'], 'webp') => 'webp', default => 'jpg',
+                };
+                $path = "intakes/{$intake->merchant_id}/{$intake->ulid}/proof-{$m->id}.{$ext}";
+                Storage::disk(config('intake.proof_disk', 'local'))->put($path, $file['body']);
+            } catch (\Throwable $e) {
+                Log::warning('[WA INTAKE] payment proof download failed', ['intake_id' => $intake->id, 'error' => $e->getMessage()]);
+                $path = null;
+            }
+        }
+        $intake->update(['status' => 'payment_review', 'payment_proof_path' => $path, 'payment_proof_message_id' => $m->id, 'pending_question' => null]);
+        $this->say($intake, $this->replies($intake)->proofReceived());
+        $this->alert($intake, 'intake_payment', 'Bukti transfer perlu dicek',
+            'bukti transfer ' . IntakeReplies::rupiah((float) $intake->total) . ' sudah dikirim. Cek lalu tandai lunas agar pesanan dibuat'
+            . ($path ? '.' : ' (foto tidak bisa diunduh, lihat di WhatsApp).'));
+    }
+
+    private function tracking(WaIntake $intake, ?WaMessage $m): void
+    {
+        $account = WaAccount::withoutGlobalScope(MerchantScope::class)->find($intake->wa_account_id);
+        $conversation = $intake->conversation()->withoutGlobalScopes()->first();
+        if (!$m || !$account || !$conversation) {
+            return;
+        }
+        $reply = app(TrackingAutoReply::class)->handle($account, $conversation, $m, Carbon::parse($m->created_at));
+        if (!$reply && !$m->fresh()->attention_reason) { // not answered and not flagged by the auto-reply either
+            $this->say($intake, $this->replies($intake)->trackingForwarded());
+            $this->alert($intake, 'intake_question', 'Pertanyaan pelanggan perlu dibalas', '"' . Str::limit((string) $m->body, 200) . '"');
+        }
+    }
+
+    // ───────────────────────────── Next step ─────────────────────────────
+
+    private function advance(WaIntake $intake): void
+    {
+        if ($this->quiet) {
+            return;
+        }
+        $r = $this->replies($intake);
+        if ($this->changed && in_array($intake->status, ['awaiting_confirmation', 'awaiting_payment'], true)) {
+            $intake->update(['status' => 'collecting', 'payment_url' => null]); // a new summary follows
+        }
+        if ($intake->status === 'payment_review') {
+            if ($this->heard && !$this->said) {
+                $this->hold($intake);
+            }
+            return;
+        }
+        if ($intake->status === 'awaiting_payment') {
+            if ($this->heard && !$this->said) {
+                $this->say($intake, $intake->payment_method === 'transfer'
+                    ? $r->askProof() : $r->paymentLink((float) $intake->total, (string) $intake->payment_url));
+            }
+            return;
+        }
+
+        $step = $this->nextStep($intake);
+        if ($step === $this->asked || ($this->asked !== null && $step === 'location_confirm')) {
+            return;
+        }
+        if (!$this->heard && $step === $intake->pending_question) {
+            return; // already asked and the customer has not answered yet (e.g. a repeated nudge)
+        }
+        if ($this->heard && !$this->changed && !$this->chatty && $step === $intake->pending_question) {
+            $retries = $intake->retries ?? [];
+            $retries[$step] = ($retries[$step] ?? 0) + 1;
+            $intake->update(['retries' => $retries]);
+            if ($retries[$step] > (int) config('intake.max_retries', 2)) {
+                $this->handover($intake, "no_answer_{$step}");
+                return;
+            }
+        }
+        $this->ask($intake, $step);
+    }
+
+    private function nextStep(WaIntake $intake): string
+    {
+        $items = $intake->items ?? [];
+        if (!$items) {
+            return 'items';
+        }
+        foreach ($items as $it) {
+            if ($it['quantity'] === null) {
+                return 'quantity';
+            }
+        }
+        if (!$intake->location_confirmed_at) {
+            if ($intake->latitude !== null && $intake->pending_question === 'location_confirm') {
+                return 'location_confirm';
+            }
+            $customer = $this->customer($intake);
+            if ($customer?->default_latitude && $customer->default_address && ($intake->retries['saved_offer'] ?? null) !== 'declined') {
+                return 'saved_address';
+            }
+            return 'location';
+        }
+        if ($intake->out_of_area && !$intake->area_approved_at) {
+            return 'area';
+        }
+        if (!$intake->customer_id && !$intake->customer_name) {
+            return 'name';
+        }
+        foreach ($items as $it) {
+            if ($it['unit_price'] === null) {
+                return 'price';
+            }
+        }
+        if (!$intake->payment_method) {
+            $methods = TenantWaSetting::forMerchant((int) $intake->merchant_id)->intakePaymentMethods();
+            if (count($methods) > 1) {
+                return 'payment';
+            }
+            $intake->update(['payment_method' => $methods[0]]);
+        }
+        return 'confirm';
+    }
+
+    private function ask(WaIntake $intake, string $step): void
+    {
+        $r = $this->replies($intake);
+        if (!in_array($step, ['area', 'price'], true)) {
+            $intake->update(['pending_question' => $step, 'status' => $step === 'confirm' ? 'awaiting_confirmation' : 'collecting', 'admin_reason' => null]);
+        }
+        $this->asked = $step;
+        switch ($step) {
+            case 'items':
+                $this->say($intake, $r->askItems());
+                break;
+            case 'quantity':
+                $item = collect($intake->items)->first(fn ($it) => $it['quantity'] === null);
+                $this->say($intake, $r->askQuantity($item['name']));
+                break;
+            case 'location_confirm':
+                $this->buttons($intake, $r->confirmShared((string) $intake->address), ['loc:yes' => 'Benar', 'loc:no' => 'Bukan']);
+                break;
+            case 'saved_address':
+                $this->buttons($intake, $r->askSavedAddress((string) $this->customer($intake)->default_address), ['saved:yes' => 'Ya, alamat ini', 'saved:no' => 'Alamat lain']);
+                break;
+            case 'location':
+                $this->send->locationRequest($intake, $this->withPrefix($r->askLocation()));
+                break;
+            case 'name':
+                $this->say($intake, $r->askName());
+                break;
+            case 'payment':
+                $methods = TenantWaSetting::forMerchant((int) $intake->merchant_id)->intakePaymentMethods();
+                $labels = ['cod' => 'Bayar di tempat', 'transfer' => 'Transfer bank', 'gateway' => 'QRIS / e-wallet'];
+                $this->buttons($intake, $r->askPayment(), collect($methods)->mapWithKeys(fn ($m) => ["pay:{$m}" => $labels[$m]])->all());
+                break;
+            case 'area':
+            case 'price':
+                $this->waitForAdmin($intake, $step);
+                break;
+            case 'confirm':
+                $this->summary($intake);
+                break;
+        }
+    }
+
+    /** An unpriced item or a location outside the radius: the admin decides, the customer is told */
+    private function waitForAdmin(WaIntake $intake, string $reason): void
+    {
+        if ($intake->status === 'awaiting_admin' && $intake->admin_reason === $reason) {
+            if ($this->heard && !$this->said) {
+                $this->hold($intake);
+            }
+            return;
+        }
+        $intake->update(['status' => 'awaiting_admin', 'admin_reason' => $reason, 'pending_question' => null]);
+        $r = $this->replies($intake);
+        if ($reason === 'area') {
+            $area = IntakeLocation::serviceArea((int) $intake->merchant_id, (float) $intake->latitude, (float) $intake->longitude);
+            $this->say($intake, $r->outOfArea((float) $intake->distance_km));
+            $this->alert($intake, 'intake_area', 'Lokasi pengantaran di luar area',
+                'lokasi ' . number_format((float) $intake->distance_km, 1, ',', '.') . " km dari depot/cabang terdekat (radius {$area['radius']} km): {$intake->address}. Setujui atau batalkan di Pesanan Chat.");
+            return;
+        }
+        $names = collect($intake->items)->filter(fn ($it) => $it['unit_price'] === null)->pluck('name')->all();
+        $this->say($intake, $r->needsPrice($names));
+        $this->alert($intake, 'intake_price', 'Harga barang perlu diisi', 'belum ada harga di katalog untuk: ' . implode(', ', $names) . '. Isi harganya di Pesanan Chat.');
+    }
+
+    /** "Still being checked", at most every 15 minutes */
+    private function hold(WaIntake $intake): void
+    {
+        if (Cache::add("wa-intake-hold:{$intake->id}", 1, now()->addMinutes(15))) {
+            $this->say($intake, $this->replies($intake)->stillWaiting());
+        }
+    }
+
+    private function summary(WaIntake $intake): void
+    {
+        $tz = $this->tz($intake);
+        if (!$intake->delivery_date) {
+            $intake->update(['delivery_date' => IntakeSchedule::nextDeliveryDay((int) $intake->merchant_id, $tz)->toDateString()]);
+        }
+        $lines = [];
+        $total = 0.0;
+        foreach ($intake->items as $it) {
+            $line = round((float) $it['unit_price'] * (float) $it['quantity'], 2);
+            $total += $line;
+            $lines[] = "• {$it['name']} × " . self::qty((float) $it['quantity']) . ' — ' . IntakeReplies::rupiah($line);
+        }
+        $intake->update(['total' => $total, 'status' => 'awaiting_confirmation', 'pending_question' => 'confirm']);
+        $r = $this->replies($intake);
+        $this->buttons($intake, $r->summary(
+            $lines, $total, (string) $intake->address, IntakeSchedule::label($intake->delivery_date, $tz),
+            IntakeReplies::PAYMENT_LABELS[$intake->payment_method ?? 'cod'], $intake->notes,
+            $intake->customer_id ? null : $intake->customer_name,
+        ), ['confirm:yes' => 'Ya, pesan', 'confirm:no' => 'Ubah']);
+    }
+
+    // ───────────────────────────── Closing ─────────────────────────────
+
+    private function finalize(WaIntake $intake): void
+    {
+        $r = $this->replies($intake);
+        $settings = TenantWaSetting::forMerchant((int) $intake->merchant_id);
+        $method = $intake->payment_method ?? 'cod';
+        if ($method === 'cod') {
+            $this->complete($intake);
+            return;
+        }
+        if ($method === 'transfer') {
+            $intake->update(['status' => 'awaiting_payment', 'pending_question' => 'payment_proof']);
+            $this->say($intake, $r->transferInstructions((float) $intake->total, (string) $settings->intake_bank_details));
+            $this->asked = 'payment_proof';
+            return;
+        }
+        try {
+            $gateway = PaymentGateways::for($settings) ?? throw new \RuntimeException('No payment gateway is switched on.');
+            $link = $gateway->createPayment($intake, $settings);
+            $intake->update(['status' => 'awaiting_payment', 'pending_question' => 'payment_link', 'payment_url' => $link['url'], 'payment_reference' => $link['reference']]);
+            $this->say($intake, $r->paymentLink((float) $intake->total, $link['url']));
+            $this->asked = 'payment_link';
+        } catch (\Throwable $e) {
+            Log::warning('[WA INTAKE] payment link failed', ['intake_id' => $intake->id, 'error' => $e->getMessage()]);
+            $this->handover($intake, 'payment_link_failed');
+        }
+    }
+
+    /** Creates the order and tells the customer */
+    private function complete(WaIntake $intake, ?User $actor = null): DeliveryOrder
+    {
+        $order = $this->createOrder($intake, $actor);
+        $tz = $this->tz($intake);
+        $this->say($intake, $this->replies($intake)->orderCreated(
+            (string) $order->order_number, IntakeSchedule::label($intake->delivery_date, $tz), (float) $intake->total, (string) $intake->payment_method,
+        ));
+        return $order;
+    }
+
+    private function createOrder(WaIntake $intake, ?User $actor): DeliveryOrder
+    {
+        return DB::transaction(function () use ($intake, $actor) {
+            $intake->refresh();
+            if ($intake->order_id && ($existing = DeliveryOrder::withoutGlobalScope(MerchantScope::class)->find($intake->order_id))) {
+                return $existing;
+            }
+            $merchantId = (int) $intake->merchant_id;
+            $customer = $this->saveCustomer($intake);
+            $items = collect($intake->items)->map(fn ($it) => ['name' => $it['name'], 'quantity' => (float) $it['quantity']])->all();
+
+            $order = DeliveryOrder::create([
+                'ulid' => (string) Str::ulid(), 'order_number' => $this->orderNumber($merchantId), 'merchant_id' => $merchantId,
+                'customer_id' => $customer->id, 'customer_name' => $intake->customer_name ?: $customer->customer_name,
+                'customer_phone' => $customer->phone ?: self::localPhone($intake->wa_id),
+                'items' => $items, 'product_name' => collect($items)->map(fn ($it) => $it['name'] . ' x' . self::qty($it['quantity']))->implode(', '),
+                'order_value' => $intake->total, 'delivery_address' => $intake->address ?: '-',
+                'delivery_latitude' => $intake->latitude, 'delivery_longitude' => $intake->longitude,
+                'delivery_notes' => trim('Pesanan via WhatsApp. ' . ($intake->notes ?? '')),
+                'requested_delivery_date' => $intake->delivery_date?->format('Y-m-d') ?? today()->toDateString(),
+                'requested_delivery_start' => now()->format('H:i'),
+                'payment_method' => ['cod' => 'cash', 'transfer' => 'transfer', 'gateway' => 'qris'][$intake->payment_method ?? 'cod'],
+                'status' => 'pending', 'order_created_at' => now(), 'created_by' => $actor?->id ?? $intake->started_by_user_id,
+            ]);
+
+            // Same delivery credit usage as an order made in Hontal
+            $subscription = MerchantSubscription::where('merchant_id', $merchantId)->whereIn('status', ['active', 'trial'])->latest()->first();
+            if ($subscription && $subscription->plan?->delivery_limit !== null) {
+                $subscription->increment('credits_used');
+            }
+
+            $intake->update(['order_id' => $order->id, 'customer_id' => $customer->id, 'status' => 'completed',
+                             'completed_at' => now(), 'closed_at' => now(), 'pending_question' => null, 'waiting_since' => null]);
+            WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $intake->id)->whereNull('order_id')->update(['order_id' => $order->id]);
+            return $order;
+        });
+    }
+
+    /** The customer: created on the first order; a confirmed location fills in a customer that has none */
+    private function saveCustomer(WaIntake $intake): Customer
+    {
+        $source = ['sharelock' => 'manual_pin', 'maps_link' => 'google_maps_link', 'geocoded' => 'address_geocoding'][$intake->location_source] ?? null;
+        $customer = $this->customer($intake);
+        if (!$customer) {
+            $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
+            $customer = Customer::create([
+                'ulid' => (string) Str::ulid(), 'merchant_id' => $intake->merchant_id,
+                'customer_name' => $intake->customer_name ?: ($conversation?->profile_name ?: 'Pelanggan WhatsApp'),
+                'phone' => self::localPhone($intake->wa_id), 'default_address' => $intake->address,
+                'default_latitude' => $intake->latitude, 'default_longitude' => $intake->longitude,
+                'location_source' => $source ?? 'unknown', 'location_last_verified_at' => $intake->location_confirmed_at, 'is_active' => true,
+            ]);
+            $conversation?->update(['customer_id' => $customer->id]);
+        } elseif (!$customer->default_latitude && $intake->location_confirmed_at && $source) {
+            $customer->update([
+                'default_address' => $customer->default_address ?: $intake->address, 'default_latitude' => $intake->latitude,
+                'default_longitude' => $intake->longitude, 'location_source' => $source, 'location_last_verified_at' => now(),
+            ]);
+        }
+        return $customer;
+    }
+
+    /** Same numbering and cache key as orders made in Hontal, so the sequences never collide */
+    private function orderNumber(int $merchantId): string
+    {
+        $today = now()->format('Ymd');
+        $cacheKey = "order_seq:{$merchantId}:{$today}";
+        if (!Cache::has($cacheKey)) {
+            $max = DeliveryOrder::withoutGlobalScope(MerchantScope::class)->withTrashed()->where('merchant_id', $merchantId)
+                ->where('order_number', 'like', "ORD-{$today}-%")->max('order_number');
+            Cache::put($cacheKey, $max ? (int) substr($max, -4) : 0, now()->endOfDay());
+        }
+        return "ORD-{$today}-" . str_pad((string) Cache::increment($cacheKey), 4, '0', STR_PAD_LEFT);
+    }
+
+    private function handover(WaIntake $intake, string $reason, bool $tell = true): void
+    {
+        $intake->update(['status' => 'handed_over', 'handover_reason' => $reason, 'pending_question' => null, 'waiting_since' => null]);
+        if ($tell && $reason !== 'window_closed') {
+            $this->say($intake, $this->replies($intake)->handover());
+        }
+        if (!in_array($reason, ['admin_replied', 'admin_stop'], true)) {
+            $this->alert($intake, 'intake_handover', 'Chat pesanan perlu dibantu admin', self::reasonText($reason) . '. Bot berhenti di chat ini.');
+        }
+    }
+
+    private function cancel(WaIntake $intake, bool $byCustomer): void
+    {
+        $intake->update(['status' => 'cancelled', 'closed_at' => now(), 'pending_question' => null, 'waiting_since' => null]);
+        if ($byCustomer) {
+            $this->say($intake, $this->replies($intake)->cancelled());
+        }
+    }
+
+    public static function reasonText(?string $reason): string
+    {
+        if ($reason && str_starts_with($reason, 'no_answer_')) {
+            return 'bot sudah 3x bertanya (' . substr($reason, 10) . ') tanpa jawaban yang jelas';
+        }
+        return self::HANDOVER_REASONS[$reason] ?? ($reason ?? '-');
+    }
+
+    // ───────────────────────────── Admin actions ─────────────────────────────
+
+    /**
+     * A reply the admin sent from the WhatsApp Business app: "#order" (inside a sentence) starts an
+     * intake, "#bot" resumes a paused one, "#stop" cancels it; any other reply pauses the bot.
+     */
+    public function appReply(WaConversation $conversation, WaMessage $echo): ?int
+    {
+        $settings = TenantWaSetting::forMerchant((int) $conversation->merchant_id);
+        if (!$settings->intakes()) {
+            return null;
+        }
+        $this->fresh();
+        $intake = WaIntake::activeFor($conversation->id);
+        $command = preg_match('/#(order|pesan|pesanan|bot|stop)\b/u', mb_strtolower((string) $echo->body), $m) ? $m[1] : null;
+
+        if ($command === 'stop') {
+            if ($intake) {
+                $this->cancel($intake, false);
+            }
+            return null;
+        }
+        if ($command !== null) {
+            if ($intake?->isOpen()) {
+                return null; // already running
+            }
+            if ($command === 'bot' && $intake?->status === 'handed_over') {
+                $this->reopen($intake);
+                return $intake->id;
+            }
+            try {
+                return $this->start($conversation, 'admin_command')->id;
+            } catch (IntakeException $e) {
+                Log::info('[WA INTAKE] #order not started', ['conversation_id' => $conversation->id, 'reason' => $e->getMessage()]);
+                return null;
+            }
+        }
+        if ($intake?->isOpen()) {
+            $this->handover($intake, 'admin_replied', false); // the admin is talking to this customer
+        }
+        return null;
+    }
+
+    /** "Resume bot" from Hontal, for a handed-over intake */
+    public function resume(WaIntake $intake): void
+    {
+        if ($intake->status !== 'handed_over') {
+            throw new IntakeException('Only a paused chat order can be resumed.');
+        }
+        $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
+        if (!$conversation?->windowOpen()) {
+            throw new IntakeException('The customer has not written in the last 24 hours, so the bot cannot message them.');
+        }
+        $this->reopen($intake);
+    }
+
+    /** Back to the bot after a pause; what was said meanwhile was handled by the admin */
+    private function reopen(WaIntake $intake): void
+    {
+        $intake->update([
+            'status' => 'collecting', 'handover_reason' => null, 'retries' => array_intersect_key($intake->retries ?? [], ['saved_offer' => 1]),
+            'last_processed_message_id' => max((int) $intake->last_processed_message_id, (int) WaMessage::withoutGlobalScope(MerchantScope::class)
+                ->where('wa_conversation_id', $intake->wa_conversation_id)->where('direction', 'inbound')->max('id')),
+        ]);
+    }
+
+    public function cancelByAdmin(WaIntake $intake): void
+    {
+        if (in_array($intake->status, WaIntake::CLOSED, true)) {
+            throw new IntakeException('This chat order is already closed.');
+        }
+        $this->cancel($intake, false);
+    }
+
+    /** The admin priced the items that had no catalogue price */
+    public function setPrices(WaIntake $intake, array $prices): void
+    {
+        if (!in_array($intake->status, ['awaiting_admin', 'collecting', 'awaiting_confirmation', 'handed_over'], true)) {
+            throw new IntakeException('Prices can no longer be changed for this chat order.');
+        }
+        $items = $intake->items ?? [];
+        foreach ($prices as $index => $price) {
+            if (!isset($items[$index]) || !is_numeric($price) || $price <= 0) {
+                throw new IntakeException('Every price must be above zero.');
+            }
+            $items[$index]['unit_price'] = (float) $price;
+            $items[$index]['price_source'] = 'admin';
+        }
+        $intake->update(['items' => $items]);
+        $this->continueAfterAdmin($intake, 'price');
+    }
+
+    /** The admin accepts a location outside the delivery radius */
+    public function approveArea(WaIntake $intake): void
+    {
+        if (!$intake->out_of_area || $intake->area_approved_at) {
+            throw new IntakeException('This location does not need approval.');
+        }
+        $intake->update(['area_approved_at' => now()]);
+        $this->continueAfterAdmin($intake, 'area');
+    }
+
+    private function continueAfterAdmin(WaIntake $intake, string $reason): void
+    {
+        if ($intake->status === 'awaiting_admin' && $intake->admin_reason === $reason) {
+            $intake->update(['status' => 'collecting', 'admin_reason' => null]);
+            $this->process($intake->id, true); // the bot goes on: next question or the summary
+        }
+    }
+
+    /** Owner or admin checked the transfer: the order is created */
+    public function markPaid(WaIntake $intake, User $user): DeliveryOrder
+    {
+        $this->fresh();
+        if (!in_array($intake->status, ['awaiting_payment', 'payment_review'], true) || $intake->payment_method === 'cod') {
+            throw new IntakeException('This chat order is not waiting for a payment.');
+        }
+        $intake->update(['paid_at' => now(), 'paid_by' => $user->id]);
+        return $this->complete($intake, $user);
+    }
+
+    /** The payment gateway reported the payment */
+    public function gatewayPaid(WaIntake $intake, string $reference): void
+    {
+        $this->fresh();
+        if ($intake->order_id || $intake->status !== 'awaiting_payment' || $intake->payment_method !== 'gateway') {
+            return;
+        }
+        $intake->update(['paid_at' => now(), 'payment_reference' => $reference]);
+        $this->complete($intake);
+    }
+
+    // ───────────────────────────── Silence ─────────────────────────────
+
+    private function waitForCustomer(WaIntake $intake): void
+    {
+        if (!in_array($intake->status, WaIntake::WAITING_FOR_CUSTOMER, true)) {
+            if ($intake->waiting_since) {
+                $intake->update(['waiting_since' => null]);
+            }
+            return;
+        }
+        $now = now();
+        $intake->update(['waiting_since' => $now]);
+        IntakeSilenceCheck::dispatch($intake->id, 'remind', $now->getTimestamp())->delay($now->copy()->addMinutes((int) config('intake.remind_after_minutes', 60)));
+        IntakeSilenceCheck::dispatch($intake->id, 'expire', $now->getTimestamp())->delay($now->copy()->addMinutes((int) config('intake.expire_after_minutes', 360)));
+    }
+
+    /** No answer for an hour: one reminder; for six hours: the intake expires and the admins are told */
+    public function silence(int $intakeId, string $what, int $since): void
+    {
+        $this->fresh();
+        $intake = WaIntake::withoutGlobalScope(MerchantScope::class)->find($intakeId);
+        if (!$intake || !in_array($intake->status, WaIntake::WAITING_FOR_CUSTOMER, true)
+            || $intake->waiting_since?->getTimestamp() !== $since) {
+            return; // answered, closed, or waiting since a later question
+        }
+        if ($what === 'remind') {
+            $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
+            if (!$intake->reminded_at && $conversation?->windowOpen()) {
+                $intake->update(['reminded_at' => now()]);
+                $this->say($intake, $this->replies($intake)->reminder());
+            }
+            return;
+        }
+        $intake->update(['status' => 'expired', 'closed_at' => now(), 'pending_question' => null, 'waiting_since' => null]);
+        $hours = round((int) config('intake.expire_after_minutes', 360) / 60);
+        $this->alert($intake, 'intake_expired', 'Chat pesanan tidak dilanjutkan',
+            "pelanggan tidak membalas {$hours} jam, pesanan belum dibuat. Isi terakhir: " . $this->draftText($intake) . '.');
+    }
+
+    // ───────────────────────────── AI ─────────────────────────────
+
+    private function extract(WaIntake $intake, array $texts): ?Extraction
+    {
+        if ($this->overBudget((int) $intake->merchant_id)) {
+            $this->handover($intake, 'budget');
+            return null;
+        }
+        [$provider, $model] = $this->ai->name();
+        try {
+            $x = $this->ai->extract($this->input((int) $intake->merchant_id, $intake, $this->history($intake), $texts));
+        } catch (AiException $e) {
+            Log::warning('[WA INTAKE] AI failed', ['intake_id' => $intake->id, 'error' => $e->getMessage()]);
+            $this->logUsage((int) $intake->merchant_id, $intake, $e->usage, $provider, $model, 'extract', $e->getMessage());
+            $this->handover($intake, 'ai_error');
+            return null;
+        }
+        $this->logUsage((int) $intake->merchant_id, $intake, $x->usage, $provider, $model, 'extract');
+        return $x;
+    }
+
+    private function input(int $merchantId, ?WaIntake $intake, Collection $history, array $texts): array
+    {
+        $tz = UnansweredWatcher::timezone($merchantId);
+        $days = ['Minggu', 'Senin', 'Selasa', 'Rabu', 'Kamis', 'Jumat', 'Sabtu'];
+        $now = Carbon::now($tz);
+        return [
+            'shop' => $this->shop($merchantId),
+            'today' => $days[$now->dayOfWeek] . ', ' . $now->format('Y-m-d'),
+            'catalogue' => ($intake ? $this->catalogue($intake) : new IntakeCatalogue($merchantId))->forModel(),
+            'draft' => $intake ? [
+                'items' => collect($intake->items ?? [])->map(fn ($it) => ['product' => $it['name'], 'quantity' => $it['quantity']])->all(),
+                'location' => $intake->location_confirmed_at ? 'confirmed' : ($intake->latitude !== null ? 'proposed' : 'missing'),
+                'name' => $intake->customer_name, 'delivery_date' => $intake->delivery_date?->format('Y-m-d'),
+                'payment' => $intake->payment_method, 'notes' => $intake->notes,
+            ] : (object) [],
+            'asked' => self::QUESTIONS[$intake?->pending_question ?? ''] ?? '-',
+            'history' => $history->all(),
+            'messages' => array_values(array_map(fn ($t) => Str::limit($t, 1000), $texts)),
+        ];
+    }
+
+    /** The chat before the new messages (last 8), as context */
+    private function history(WaIntake $intake): Collection
+    {
+        return WaMessage::withoutGlobalScope(MerchantScope::class)
+            ->where('wa_conversation_id', $intake->wa_conversation_id)
+            ->where('id', '<', $this->firstNew)
+            ->whereIn('direction', ['inbound', 'outbound'])->where(fn ($q) => $q->whereNull('event')->orWhereIn('event', ['intake_bot', 'app_reply', 'reply', 'auto_reply']))
+            ->orderByDesc('id')->limit(8)->get(['direction', 'body'])->reverse()->values()
+            ->map(fn ($m) => ['from' => $m->direction === 'inbound' ? 'customer' : 'shop', 'text' => Str::limit(preg_replace('/\n\[.*\]$/u', '', (string) $m->body), 300)]);
+    }
+
+    private function overBudget(int $merchantId): bool
+    {
+        $budget = (float) (TenantWaSetting::forMerchant($merchantId)->intake_ai_budget_usd ?? config('intake.default_budget_usd', 2.0));
+        return AiUsageLog::spentThisMonth($merchantId, UnansweredWatcher::timezone($merchantId)) >= $budget;
+    }
+
+    private function logUsage(int $merchantId, ?WaIntake $intake, ?Usage $u, string $provider, string $model, string $purpose, ?string $error = null): AiUsageLog
+    {
+        $log = AiUsageLog::create([
+            'merchant_id' => $merchantId, 'wa_intake_id' => $intake?->id, 'provider' => $u->provider ?? $provider, 'model' => $u->model ?? $model,
+            'purpose' => $purpose, 'input_tokens' => $u->inputTokens ?? 0, 'cached_tokens' => $u->cachedTokens ?? 0,
+            'output_tokens' => $u->outputTokens ?? 0, 'reasoning_tokens' => $u->reasoningTokens ?? 0, 'cost_usd' => $u->costUsd ?? 0,
+            'duration_ms' => $u?->durationMs, 'success' => $error === null, 'error' => $error ? mb_substr($error, 0, 500) : null,
+        ]);
+        if ($intake) {
+            $this->count($intake, $u);
+        }
+        return $log;
+    }
+
+    private function count(WaIntake $intake, ?Usage $u): void
+    {
+        $intake->update([
+            'ai_calls' => $intake->ai_calls + 1,
+            'ai_input_tokens' => $intake->ai_input_tokens + ($u->inputTokens ?? 0),
+            'ai_cached_tokens' => $intake->ai_cached_tokens + ($u->cachedTokens ?? 0),
+            'ai_output_tokens' => $intake->ai_output_tokens + ($u->outputTokens ?? 0),
+            'ai_cost_usd' => round($intake->ai_cost_usd + ($u->costUsd ?? 0), 6),
+        ]);
+    }
+
+    // ───────────────────────────── Helpers ─────────────────────────────
+
+    /** Per-run state back to its start (the engine may serve several runs) */
+    private function fresh(): void
+    {
+        $this->heard = $this->changed = $this->chatty = $this->quiet = $this->said = false;
+        $this->asked = $this->prefix = null;
+        $this->firstNew = PHP_INT_MAX;
+    }
+
+    private function say(WaIntake $intake, string $text): void
+    {
+        $this->send->text($intake, $this->withPrefix($text));
+    }
+
+    private function buttons(WaIntake $intake, string $text, array $buttons): void
+    {
+        $this->send->buttons($intake, $this->withPrefix($text), $buttons);
+    }
+
+    /** Every message the bot sends passes here (the greeting goes in front of the first) */
+    private function withPrefix(string $text): string
+    {
+        $this->said = true;
+        if ($this->prefix === null) {
+            return $text;
+        }
+        $text = $this->prefix === $text ? $text : $this->prefix . "\n\n" . $text;
+        $this->prefix = null;
+        return $text;
+    }
+
+    private function alert(WaIntake $intake, string $kind, string $title, string $body): void
+    {
+        $name = $intake->customer_name ?: WaConversation::withoutGlobalScope(MerchantScope::class)->whereKey($intake->wa_conversation_id)->value('profile_name');
+        $phone = PhoneNumber::display($intake->wa_id);
+        $this->alerts->send((int) $intake->merchant_id, $kind, $title, ($name ? "{$name} ({$phone})" : $phone) . ': ' . $body,
+            config('whatsapp.dashboard_url') . '/chat-orders?intake=' . $intake->ulid, ['order_id' => $intake->order_id]);
+    }
+
+    private function draftText(WaIntake $intake): string
+    {
+        $items = collect($intake->items ?? [])->map(fn ($it) => $it['name'] . ($it['quantity'] !== null ? ' × ' . self::qty((float) $it['quantity']) : ''))->implode(', ');
+        return $items !== '' ? $items : 'belum ada barang';
+    }
+
+    private function catalogue(WaIntake $intake): IntakeCatalogue
+    {
+        return $this->catalogues[$intake->merchant_id] ??= new IntakeCatalogue((int) $intake->merchant_id);
+    }
+
+    private function customer(WaIntake $intake): ?Customer
+    {
+        return $intake->customer_id ? Customer::withoutGlobalScope(MerchantScope::class)->find($intake->customer_id) : null;
+    }
+
+    private function replies(WaIntake $intake): IntakeReplies
+    {
+        return new IntakeReplies($intake, $this->shop((int) $intake->merchant_id));
+    }
+
+    private function shop(int $merchantId): string
+    {
+        return (string) (Merchant::withoutGlobalScopes()->whereKey($merchantId)->value('company_name') ?: 'toko kami');
+    }
+
+    private function tz(WaIntake $intake): string
+    {
+        return UnansweredWatcher::timezone((int) $intake->merchant_id);
+    }
+
+    public static function qty(float $q): string
+    {
+        return rtrim(rtrim(number_format($q, 3, ',', ''), '0'), ',');
+    }
+
+    public static function localPhone(string $waId): string
+    {
+        return str_starts_with($waId, '62') ? '0' . substr($waId, 2) : '+' . $waId;
+    }
+}

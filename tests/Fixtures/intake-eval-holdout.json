@@ -1,0 +1,37 @@
+{
+  "note": "Held-out synthetic chats (made-up), written after the prompt was tuned on intake-eval.json; never used for tuning. Run: php artisan intake:eval tests/Fixtures/intake-eval-holdout.json",
+  "today": "Senin, 2026-12-07",
+  "shop": "Toko Air & Gas Sejahtera (contoh)",
+  "catalogue": [
+    {"id": 1, "name": "Aqua Galon 19L (galon)"},
+    {"id": 2, "name": "Le Minerale Galon 15L (galon)"},
+    {"id": 3, "name": "Air Isi Ulang Galon (galon)"},
+    {"id": 4, "name": "Gas Elpiji 3 kg (tabung)"},
+    {"id": 5, "name": "Gas Elpiji 12 kg (tabung)"},
+    {"id": 6, "name": "Bright Gas 5,5 kg (tabung)"},
+    {"id": 7, "name": "Telur Ayam (kg)"},
+    {"id": 8, "name": "Telur Ayam (tray)"},
+    {"id": 9, "name": "Beras Premium 5 kg (karung)"},
+    {"id": 10, "name": "Minyak Goreng 2 L (pouch)"},
+    {"id": 11, "name": "Aqua Botol 600 ml (dus)"},
+    {"id": 12, "name": "Gula Pasir 1 kg (bungkus)"}
+  ],
+  "cases": [
+    {"id": 101, "messages": ["min, galon le minerale 2 sm telur sekilo ya"], "expect": {"intent": "order", "items": [[2, 2], [7, 1]]}},
+    {"id": 102, "messages": ["pesen gas yg 12kg 2 tabung, dianter jam 4 sore bisa?"], "expect": {"intent": ["order", "question"], "items": [[5, 2]]}},
+    {"id": 103, "messages": ["kak isi ulang 3, aqua 1"], "expect": {"intent": "order", "items": [[3, 3], [1, 1]]}},
+    {"id": 104, "draft": {"items": [{"product": "Telur Ayam (kg)", "quantity": 1}]}, "messages": ["telurnya 2 kilo aja deh kak"], "expect": {"intent": "order", "items": [[7, 2, "set"]]}},
+    {"id": 105, "draft": {"items": [{"product": "Gas Elpiji 3 kg (tabung)", "quantity": 2}, {"product": "Gula Pasir 1 kg (bungkus)", "quantity": 1}]}, "messages": ["gula ga jadi, gasnya tetep 2"], "expect": {"intent": "order", "items": [[12, "any", "remove"]]}},
+    {"id": 106, "messages": ["rumah sy di gg. Sukamaju no 21, cat pagar ijo, belakang SD"], "asked": "Please share the delivery location or type the address.", "expect": {"intent": "order", "items": [], "address": true}},
+    {"id": 107, "asked": "Whose name is the order under?", "messages": ["Dewi Lestari kak"], "expect": {"intent": "order", "items": [], "customer_name": "dewi"}},
+    {"id": 108, "asked": "How would you like to pay?", "messages": ["cash aja pas nyampe"], "expect": {"intent": "order", "items": [], "payment_method": "cod"}},
+    {"id": 109, "asked": "Is this order summary right? (yes/no)", "draft": {"items": [{"product": "Aqua Galon 19L (galon)", "quantity": 1}]}, "messages": ["udah bener kak, makasih"], "expect": {"intent": "confirm", "items": []}},
+    {"id": 110, "asked": "Is this order summary right? (yes/no)", "draft": {"items": [{"product": "Aqua Galon 19L (galon)", "quantity": 1}]}, "messages": ["bentar kak alamatnya salah"], "expect": {"intent": ["reject", "order"], "items": []}},
+    {"id": 111, "messages": ["ini yg bales orang atau mesin sih"], "expect": {"intent": ["question", "other"], "items": [], "asks_if_bot": true}},
+    {"id": 112, "messages": ["sy ibu2 ya kak bukan kakak hehe"], "expect": {"intent": ["other", "smalltalk"], "items": [], "salutation": "bu"}},
+    {"id": 113, "messages": ["galon kemarin belum dateng nih"], "expect": {"intent": "tracking", "items": []}},
+    {"id": 114, "messages": ["jam brp tutup kak?"], "expect": {"intent": "question", "items": []}},
+    {"id": 115, "messages": ["kirim rabu aja ya, aqua botol 2 dus"], "expect": {"intent": "order", "items": [[11, 2]], "delivery_date": "2026-12-09"}},
+    {"id": 116, "messages": ["sapu lidi 1 sama aqua galon 1"], "expect": {"intent": "order", "items": [[null, 1], [1, 1]]}}
+  ]
+}

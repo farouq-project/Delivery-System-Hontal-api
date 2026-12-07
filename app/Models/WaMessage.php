@@ -16,7 +16,7 @@ class WaMessage extends Model
     }
 
     protected $fillable = [
-        'merchant_id', 'wa_account_id', 'wa_conversation_id', 'order_id', 'direction', 'event', 'type',
+        'merchant_id', 'wa_account_id', 'wa_conversation_id', 'order_id', 'wa_intake_id', 'direction', 'event', 'type',
         'template_name', 'wa_id', 'body', 'payload', 'wamid', 'status', 'error_code', 'error_message',
         'attempts', 'dedupe_key', 'sent_at', 'delivered_at', 'read_at', 'failed_at',
         'attention_reason', 'resolved_at', 'resolved_by', 'alert_message_id',

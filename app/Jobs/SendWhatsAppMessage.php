@@ -97,6 +97,9 @@ class SendWhatsAppMessage implements ShouldQueue
         if ($message->event === 'auto_reply' && !$settings->auto_reply_enabled) {
             return 'Not sent: the auto-reply was switched off.';
         }
+        if ($message->event === 'intake_bot' && !$settings->intake_enabled) {
+            return 'Not sent: order via chat was switched off.';
+        }
         if (!in_array($message->event, TenantWaSetting::EVENTS, true)) {
             return null; // admin alerts and replies
         }

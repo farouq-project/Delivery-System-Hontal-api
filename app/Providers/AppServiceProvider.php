@@ -25,6 +25,8 @@ class AppServiceProvider extends ServiceProvider
     public function register(): void
     {
         $this->app->singleton(FeatureManager::class);
+        // Order via chat: the AI provider behind one interface (config intake.ai.provider)
+        $this->app->bind(\App\Services\Intake\Ai\OrderExtractor::class, \App\Services\Intake\Ai\OpenAiExtractor::class);
     }
 
     public function boot(): void

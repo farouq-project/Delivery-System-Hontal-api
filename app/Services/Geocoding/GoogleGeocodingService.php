@@ -69,6 +69,53 @@ class GoogleGeocodingService
         return $result;
     }
 
+    /**
+     * Like geocode(), plus how precise the match is (geometry.location_type, result types,
+     * partial_match), so a vague match is never taken for the exact place. Cached apart.
+     *
+     * @return array{formatted_address: string, latitude: float, longitude: float, place_id: ?string,
+     *               location_type: ?string, types: list<string>, partial_match: bool}|null
+     */
+    public function geocodeDetailed(string $address, ?int $merchantId = null): ?array
+    {
+        if (empty($this->apiKey) || $this->apiKey === 'YOUR_GOOGLE_MAPS_API_KEY_HERE') {
+            return $this->mockGeocode($address) + ['location_type' => 'ROOFTOP', 'types' => ['street_address'], 'partial_match' => false];
+        }
+
+        $cacheKey = 'geo2:' . md5(strtolower(trim($address)));
+        $cacheHit = Cache::has($cacheKey);
+        $startTime = microtime(true);
+
+        $result = Cache::remember($cacheKey, $this->cacheTtl, function () use ($address) {
+            try {
+                $data = Http::timeout(10)->get('https://maps.googleapis.com/maps/api/geocode/json', [
+                    'address' => $address, 'region' => 'id', 'components' => 'country:ID', 'language' => 'id', 'key' => $this->apiKey,
+                ])->json();
+                if (($data['status'] ?? '') !== 'OK' || empty($data['results'])) {
+                    return null;
+                }
+                $r = $data['results'][0];
+                return [
+                    'formatted_address' => $r['formatted_address'],
+                    'latitude'          => $r['geometry']['location']['lat'],
+                    'longitude'         => $r['geometry']['location']['lng'],
+                    'place_id'          => $r['place_id'] ?? null,
+                    'location_type'     => $r['geometry']['location_type'] ?? null,
+                    'types'             => $r['types'] ?? [],
+                    'partial_match'     => (bool) ($r['partial_match'] ?? false),
+                ];
+            } catch (\Exception $e) {
+                Log::warning('Geocoding exception', ['error' => $e->getMessage()]);
+                return null;
+            }
+        });
+
+        if ($result && $merchantId) {
+            $this->logUsage($merchantId, 'geocoding', 1, $cacheHit, $cacheKey, $cacheHit ? null : (int) round((microtime(true) - $startTime) * 1000));
+        }
+        return $result;
+    }
+
     public function reverseGeocode(float $lat, float $lng): ?string
     {
         if (empty($this->apiKey) || $this->apiKey === 'YOUR_GOOGLE_MAPS_API_KEY_HERE') {

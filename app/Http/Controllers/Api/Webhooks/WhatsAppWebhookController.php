@@ -3,13 +3,19 @@
 namespace App\Http\Controllers\Api\Webhooks;
 
 use App\Http\Controllers\Controller;
+use App\Jobs\CheckIntakeKeyword;
+use App\Jobs\ProcessIntake;
 use App\Models\Customer;
 use App\Models\Scopes\MerchantScope;
+use App\Models\TenantWaSetting;
 use App\Models\WaAccount;
 use App\Models\WaConversation;
+use App\Models\WaIntake;
 use App\Models\WaMessage;
+use App\Services\Intake\IntakeEngine;
 use App\Services\WhatsApp\PhoneNumber;
 use App\Services\WhatsApp\TrackingAutoReply;
+use App\Services\WhatsApp\TrackingKeywords;
 use App\Services\WhatsApp\UnansweredWatcher;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -28,6 +34,10 @@ use Illuminate\Support\Facades\Log;
  *
  * Meta's timestamps are Unix seconds; they are stored in the app's time zone like every other
  * time in the database.
+ *
+ * Order via chat (per-merchant switch, default off): while the bot is taking an order in a chat,
+ * the customer's messages go to the bot (after the response), not to the unanswered-message
+ * alert or the tracking auto-reply.
  */
 class WhatsAppWebhookController extends Controller
 {
@@ -163,17 +173,54 @@ class WhatsAppWebhookController extends Controller
                 'last_inbound_at' => $at, 'last_message_at' => $at, 'unread_count' => $conversation->unread_count + 1,
             ]);
 
+            if ($intake = $this->openIntake($account, $conversation)) {
+                $message->update(['wa_intake_id' => $intake->id]);
+                ProcessIntake::dispatchAfterResponse($intake->id);
+                continue;
+            }
+
             try {
                 // First the unanswered clock (a tracking auto-reply may answer right after)
                 app(UnansweredWatcher::class)->received($account, $conversation, $message);
             } catch (\Throwable $e) {
                 report($e);
             }
+            $reply = null;
             try {
-                app(TrackingAutoReply::class)->handle($account, $conversation, $message, $at);
+                $reply = app(TrackingAutoReply::class)->handle($account, $conversation, $message, $at);
             } catch (\Throwable $e) {
                 report($e); // the message is stored either way; Meta must still get its 200
             }
+            if (!$reply) {
+                $this->intakeKeyword($account, $conversation, $message);
+            }
+        }
+    }
+
+    /** The chat order the bot is working on in this chat, when order via chat is on */
+    private function openIntake(WaAccount $account, WaConversation $conversation): ?WaIntake
+    {
+        try {
+            return TenantWaSetting::forMerchant((int) $account->merchant_id)->intakes() ? WaIntake::openFor($conversation->id) : null;
+        } catch (\Throwable $e) {
+            report($e);
+            return null;
+        }
+    }
+
+    /** With the keyword switch on, an order word in the customer's text lets the model decide whether to start */
+    private function intakeKeyword(WaAccount $account, WaConversation $conversation, WaMessage $message): void
+    {
+        try {
+            $settings = TenantWaSetting::forMerchant((int) $account->merchant_id);
+            if ($settings->intakes() && $settings->intake_keywords_enabled && $message->type === 'text' && $account->status === 'active'
+                && $conversation->wa_id !== PhoneNumber::toWaId($settings->admin_wa_number)
+                && TrackingKeywords::matches((string) $message->body, $settings->intakeKeywords())
+                && !WaIntake::activeFor($conversation->id)) {
+                CheckIntakeKeyword::dispatchAfterResponse($message->id);
+            }
+        } catch (\Throwable $e) {
+            report($e);
         }
     }
 
@@ -196,7 +243,7 @@ class WhatsAppWebhookController extends Controller
                 ['merchant_id' => $account->merchant_id, 'customer_id' => $this->customerId((int) $account->merchant_id, $waId)],
             );
             $orders = TrackingAutoReply::ordersOnTheWay((int) $account->merchant_id, $waId);
-            WaMessage::create([
+            $echo = WaMessage::create([
                 'merchant_id' => $account->merchant_id, 'wa_account_id' => $account->id, 'wa_conversation_id' => $conversation->id,
                 'order_id' => $orders->count() === 1 ? $orders->first()->id : null, // shown in that order's WhatsApp log
                 'direction' => 'outbound', 'event' => 'app_reply', 'type' => $type, 'wa_id' => $waId, 'wamid' => $e['id'] ?? null,
@@ -205,6 +252,15 @@ class WhatsAppWebhookController extends Controller
             ]);
             $conversation->update(['last_outbound_at' => $at, 'last_message_at' => $at]);
             $conversation->resolveQuestions('app_reply');
+
+            try {
+                // Order via chat: "#order" starts the bot, "#bot" resumes it, "#stop" cancels; any other reply pauses it
+                if ($intakeId = app(IntakeEngine::class)->appReply($conversation, $echo)) {
+                    ProcessIntake::dispatchAfterResponse($intakeId, true);
+                }
+            } catch (\Throwable $e) {
+                report($e);
+            }
         }
     }
 

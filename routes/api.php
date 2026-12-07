@@ -44,12 +44,15 @@ use App\Http\Controllers\Api\V1\Kirim\KirimCreditController;
 use App\Http\Controllers\Api\V1\Inventory\ProductController as InventoryProductController;
 use App\Http\Controllers\Api\V1\Inventory\StockController;
 use App\Http\Controllers\Api\V1\Pos\PosController;
+use App\Http\Controllers\Api\V1\WhatsAppIntakeController;
+use App\Http\Controllers\Api\Webhooks\PaymentWebhookController;
 use Illuminate\Support\Facades\Route;
 
 // ─── WEBHOOKS (no auth; verified by signature) ────────────────────────────────
 Route::prefix('webhooks')->middleware('throttle:600,1')->group(function () {
     Route::get('whatsapp',  [WhatsAppWebhookController::class, 'verify']);
     Route::post('whatsapp', [WhatsAppWebhookController::class, 'receive']);
+    Route::post('payments/midtrans', [PaymentWebhookController::class, 'midtrans']);
 });
 
 // ─── PUBLIC ROUTES (no auth) ──────────────────────────────────────────────────
@@ -310,6 +313,20 @@ Route::prefix('v1')->group(function () {
         Route::delete('templates/{template}', [WhatsAppSettingsController::class, 'destroyTemplate']);
         Route::get('attention',             [WhatsAppSettingsController::class, 'attention']);
         Route::post('conversations/{conversation}/resolve', [WhatsAppSettingsController::class, 'resolveAttention']);
+    });
+
+    // ─── CHAT ORDERS (order via WhatsApp chat; marking a transfer paid is owner/admin only) ───
+    Route::middleware(['auth:sanctum', 'role:super_admin,developer,merchant_owner,dispatcher,merchant_ops'])->prefix('whatsapp')->group(function () {
+        Route::get('intakes',                              [WhatsAppIntakeController::class, 'index']);
+        Route::get('intakes/{intake}',                     [WhatsAppIntakeController::class, 'show']);
+        Route::get('intakes/{intake}/proof',               [WhatsAppIntakeController::class, 'proof']);
+        Route::post('intakes/{intake}/prices',             [WhatsAppIntakeController::class, 'setPrices']);
+        Route::post('intakes/{intake}/approve-area',       [WhatsAppIntakeController::class, 'approveArea']);
+        Route::post('intakes/{intake}/mark-paid',          [WhatsAppIntakeController::class, 'markPaid']);
+        Route::post('intakes/{intake}/resume',             [WhatsAppIntakeController::class, 'resume']);
+        Route::post('intakes/{intake}/cancel',             [WhatsAppIntakeController::class, 'cancel']);
+        Route::get('chats',                                [WhatsAppIntakeController::class, 'chats']);
+        Route::post('chats/{conversation}/start-order',    [WhatsAppIntakeController::class, 'start']);
     });
 
     // ─── USER MANAGEMENT (developer / super_admin / merchant_owner) ───

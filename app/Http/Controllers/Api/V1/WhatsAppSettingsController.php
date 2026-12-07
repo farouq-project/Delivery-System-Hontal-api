@@ -72,7 +72,30 @@ class WhatsAppSettingsController extends Controller
             'quiet_hours_enabled'      => 'sometimes|boolean',
             'quiet_start'              => 'sometimes|nullable|date_format:H:i',
             'quiet_end'                => 'sometimes|nullable|date_format:H:i',
+            'intake_enabled'           => 'sometimes|boolean',
+            'intake_keywords_enabled'  => 'sometimes|boolean',
+            'intake_keywords'          => 'sometimes|nullable|array|max:30',
+            'intake_keywords.*'        => 'nullable|string|max:50',
+            'intake_ai_budget_usd'     => 'sometimes|numeric|min:0|max:100',
+            'intake_cod_enabled'       => 'sometimes|boolean',
+            'intake_transfer_enabled'  => 'sometimes|boolean',
+            'intake_bank_details'      => 'sometimes|nullable|string|max:500',
+            'payment_gateway_enabled'  => 'sometimes|boolean',
+            'payment_gateway'          => 'sometimes|nullable|in:midtrans',
+            'payment_gateway_server_key' => 'sometimes|nullable|string|max:200',
+            'payment_gateway_client_key' => 'sometimes|nullable|string|max:200',
+            'payment_gateway_sandbox'  => 'sometimes|boolean',
         ]);
+        if ($error = $this->intakeErrors($merchantId, $data)) {
+            return response()->json(['message' => reset($error)[0], 'errors' => $error], 422);
+        }
+        if (array_key_exists('intake_keywords', $data)) {
+            $words = collect($data['intake_keywords'] ?? [])->map(fn ($k) => mb_strtolower(trim((string) $k)))->filter()->unique()->values()->all();
+            $data['intake_keywords'] = $words && $words !== config('intake.default_keywords') ? $words : null; // null = defaults
+        }
+        if (array_key_exists('payment_gateway_server_key', $data) && trim((string) $data['payment_gateway_server_key']) === '') {
+            unset($data['payment_gateway_server_key']); // left empty: keep the stored key (it is never sent back)
+        }
         $quietOn = $data['quiet_hours_enabled'] ?? TenantWaSetting::forMerchant($merchantId)->quiet_hours_enabled;
         $quietStart = array_key_exists('quiet_start', $data) ? $data['quiet_start'] : TenantWaSetting::forMerchant($merchantId)->quiet_start;
         $quietEnd = array_key_exists('quiet_end', $data) ? $data['quiet_end'] : TenantWaSetting::forMerchant($merchantId)->quiet_end;
@@ -115,6 +138,31 @@ class WhatsAppSettingsController extends Controller
         Cache::forget("wa:arriving:{$merchantId}");
 
         return response()->json(['data' => $this->overview($merchantId)]);
+    }
+
+    /** Order via chat: a transfer needs bank details, an online payment its provider and key, sandbox only */
+    private function intakeErrors(int $merchantId, array $data): ?array
+    {
+        $current = TenantWaSetting::forMerchant($merchantId);
+        $value = fn (string $key) => array_key_exists($key, $data) ? $data[$key] : $current->{$key};
+        if ($value('intake_transfer_enabled') && trim((string) $value('intake_bank_details')) === '') {
+            return ['intake_bank_details' => ['Add the bank account details for transfers.']];
+        }
+        if (array_key_exists('payment_gateway_sandbox', $data) && !$data['payment_gateway_sandbox']) {
+            return ['payment_gateway_sandbox' => ['Only the Midtrans sandbox can be used for now.']];
+        }
+        $key = array_key_exists('payment_gateway_server_key', $data) && trim((string) $data['payment_gateway_server_key']) !== ''
+            ? $data['payment_gateway_server_key'] : $current->payment_gateway_server_key;
+        if ($value('payment_gateway_enabled') && (!$value('payment_gateway') || !$key)) {
+            return ['payment_gateway_server_key' => ['Choose the provider and add its server key.']];
+        }
+        if (array_key_exists('payment_gateway_server_key', $data) && str_starts_with(trim((string) $data['payment_gateway_server_key']), 'Mid-server-')) {
+            return ['payment_gateway_server_key' => ['That is a production key; only sandbox keys (SB-Mid-server-…) can be used for now.']];
+        }
+        if (!$value('intake_cod_enabled') && !$value('intake_transfer_enabled') && !$value('payment_gateway_enabled')) {
+            return ['intake_cod_enabled' => ['Keep at least one payment method.']];
+        }
+        return null;
     }
 
     // ── Number ──────────────────────────────────────────────────────────────────────────
@@ -463,6 +511,19 @@ class WhatsAppSettingsController extends Controller
                 'recipients'       => app(AdminAlerts::class)->recipients($merchantId)->count(),
             ],
             'auto_reply_defaults' => ['keywords' => TenantWaSetting::DEFAULT_KEYWORDS, 'text' => TenantWaSetting::DEFAULT_REPLY],
+            'intake' => $settings->only(['intake_enabled', 'intake_keywords_enabled', 'intake_keywords', 'intake_ai_budget_usd',
+                                         'intake_cod_enabled', 'intake_transfer_enabled', 'intake_bank_details',
+                                         'payment_gateway_enabled', 'payment_gateway', 'payment_gateway_client_key', 'payment_gateway_sandbox'])
+                + [
+                    'has_gateway_server_key' => (bool) $settings->payment_gateway_server_key,
+                    'default_keywords' => config('intake.default_keywords'),
+                    'ai_spent_usd' => round(\App\Models\AiUsageLog::spentThisMonth($merchantId, $this->timezone($merchantId)), 4),
+                    'ai_configured' => (bool) config('intake.ai.api_key'),
+                    'ai_model' => config('intake.ai.model'),
+                    'payment_notification_url' => rtrim(config('app.url'), '/') . '/api/webhooks/payments/midtrans',
+                    'catalogue_priced' => \Illuminate\Support\Facades\DB::table('product_units')->where('merchant_id', $merchantId)
+                        ->where('is_active', true)->where('selling_price', '>', 0)->count(),
+                ],
             'attention_count' => $this->openQuestions($merchantId)->distinct()->count('wa_conversation_id'),
             'admin_number_is_business' => (bool) $account?->isOwnNumber(PhoneNumber::toWaId($settings->admin_wa_number)),
             'timezone' => $this->timezone($merchantId),
