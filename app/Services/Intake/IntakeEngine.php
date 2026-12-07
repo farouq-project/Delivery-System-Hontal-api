@@ -133,7 +133,15 @@ class IntakeEngine
                 }
                 $from = (clone $inbound)->where('created_at', '>=', $since)->min('id');
             }
-            $customer = $conversation->customer_id ? Customer::withoutGlobalScope(MerchantScope::class)->find($conversation->customer_id) : null;
+            // The chat's customer, or one added in Hontal since the chat began (matched by phone like the webhook)
+            $customer = $conversation->customer_id
+                ? Customer::withoutGlobalScope(MerchantScope::class)->find($conversation->customer_id)
+                : Customer::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)
+                    ->where('phone', 'like', '%' . substr($conversation->wa_id, -4))->get()
+                    ->first(fn (Customer $c) => PhoneNumber::toWaId($c->phone) === $conversation->wa_id);
+            if ($customer && !$conversation->customer_id) {
+                $conversation->update(['customer_id' => $customer->id]);
+            }
 
             return WaIntake::create([
                 'ulid' => (string) Str::ulid(), 'merchant_id' => $merchantId, 'wa_account_id' => $account->id,

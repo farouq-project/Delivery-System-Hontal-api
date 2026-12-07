@@ -643,6 +643,23 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame(1, Customer::withoutGlobalScope(MerchantScope::class)->count());
     }
 
+    public function test_a_customer_added_after_the_chat_began_is_recognised_by_phone(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $this->say('halo kak'); // the chat exists before the customer does
+        $this->assertNull($this->conversation()->customer_id);
+        $customer = Customer::create(['ulid' => (string) Str::ulid(), 'merchant_id' => $merchant->id, 'customer_name' => 'Rina Uji Coba', 'phone' => '081200001234',
+            'default_address' => 'Alun-alun Garut', 'default_latitude' => -7.2135, 'default_longitude' => 107.9046, 'location_source' => 'manual_pin']);
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 1]));
+        $this->startOrder($owner);
+
+        $this->assertSame($customer->id, $this->intake()->customer_id);
+        $this->assertSame($customer->id, $this->conversation()->customer_id);
+        $this->assertStringContainsString("Diantar ke alamat biasa ya kak?\n📍 Alun-alun Garut", $this->lastBot());
+        $this->tap('saved:yes');
+        $this->assertSame(['awaiting_admin', 'area'], [$this->intake()->status, $this->intake()->admin_reason]); // 40,8 km: outside the 10 km radius
+    }
+
     public function test_online_payment_through_the_merchants_midtrans_sandbox(): void
     {
         [, $owner] = $this->shop(['intake_cod_enabled' => false, 'payment_gateway_enabled' => true, 'payment_gateway' => 'midtrans',
