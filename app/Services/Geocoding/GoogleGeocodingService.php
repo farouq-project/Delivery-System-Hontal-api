@@ -76,21 +76,22 @@ class GoogleGeocodingService
      * @return array{formatted_address: string, latitude: float, longitude: float, place_id: ?string,
      *               location_type: ?string, types: list<string>, partial_match: bool}|null
      */
-    public function geocodeDetailed(string $address, ?int $merchantId = null): ?array
+    public function geocodeDetailed(string $address, ?int $merchantId = null, ?string $bounds = null): ?array
     {
         if (empty($this->apiKey) || $this->apiKey === 'YOUR_GOOGLE_MAPS_API_KEY_HERE') {
             return $this->mockGeocode($address) + ['location_type' => 'ROOFTOP', 'types' => ['street_address'], 'partial_match' => false];
         }
 
-        $cacheKey = 'geo2:' . md5(strtolower(trim($address)));
+        $cacheKey = 'geo2:' . md5(strtolower(trim($address)) . '|' . $bounds);
         $cacheHit = Cache::has($cacheKey);
         $startTime = microtime(true);
 
-        $result = Cache::remember($cacheKey, $this->cacheTtl, function () use ($address) {
+        $result = Cache::remember($cacheKey, $this->cacheTtl, function () use ($address, $bounds) {
             try {
-                $data = Http::timeout(10)->get('https://maps.googleapis.com/maps/api/geocode/json', [
-                    'address' => $address, 'region' => 'id', 'components' => 'country:ID', 'language' => 'id', 'key' => $this->apiKey,
-                ])->json();
+                // bounds ("lat,lng|lat,lng") prefers results in the merchant's area without excluding others
+                $data = Http::timeout(10)->get('https://maps.googleapis.com/maps/api/geocode/json', array_filter([
+                    'address' => $address, 'region' => 'id', 'components' => 'country:ID', 'language' => 'id', 'bounds' => $bounds, 'key' => $this->apiKey,
+                ]))->json();
                 if (($data['status'] ?? '') !== 'OK' || empty($data['results'])) {
                     return null;
                 }
@@ -114,6 +115,52 @@ class GoogleGeocodingService
             $this->logUsage($merchantId, 'geocoding', 1, $cacheHit, $cacheKey, $cacheHit ? null : (int) round((microtime(true) - $startTime) * 1000));
         }
         return $result;
+    }
+
+    /**
+     * Places Text Search (New), for addresses and places the Geocoding API does not pin
+     * ("Perum Griya Asri Blok C7", "warung bu Iis dekat SDN 2"). Null when nothing is found or
+     * the Places API is not enabled for the key.
+     *
+     * @return array{formatted_address: string, latitude: float, longitude: float, name: ?string, types: list<string>}|null
+     */
+    public function placeSearch(string $query, ?int $merchantId = null, ?array $near = null): ?array
+    {
+        if (empty($this->apiKey) || $this->apiKey === 'YOUR_GOOGLE_MAPS_API_KEY_HERE') {
+            return null;
+        }
+        $cacheKey = 'place1:' . md5(strtolower(trim($query)) . '|' . json_encode($near));
+        $cacheHit = Cache::has($cacheKey);
+        $result = Cache::remember($cacheKey, $this->cacheTtl, function () use ($query, $near) {
+            try {
+                $response = Http::timeout(10)->withHeaders([
+                    'X-Goog-Api-Key' => $this->apiKey,
+                    'X-Goog-FieldMask' => 'places.displayName,places.formattedAddress,places.location,places.types',
+                ])->post('https://places.googleapis.com/v1/places:searchText', array_filter([
+                    'textQuery' => $query, 'languageCode' => 'id', 'regionCode' => 'ID', 'pageSize' => 1,
+                    'locationBias' => $near ? ['circle' => ['center' => ['latitude' => $near[0], 'longitude' => $near[1]], 'radius' => 20000.0]] : null,
+                ]));
+                $place = $response->json('places.0');
+                if ($response->failed() || !$place || !isset($place['location']['latitude'])) {
+                    if ($response->failed()) {
+                        Log::warning('Places text search failed', ['status' => $response->status()]);
+                    }
+                    return false; // cached as "nothing" so a failing query is not repeated for a day
+                }
+                return [
+                    'formatted_address' => $place['formattedAddress'] ?? ($place['displayName']['text'] ?? $query),
+                    'latitude' => (float) $place['location']['latitude'], 'longitude' => (float) $place['location']['longitude'],
+                    'name' => $place['displayName']['text'] ?? null, 'types' => $place['types'] ?? [],
+                ];
+            } catch (\Exception $e) {
+                Log::warning('Places text search exception', ['error' => $e->getMessage()]);
+                return false;
+            }
+        });
+        if ($result && $merchantId) {
+            $this->logUsage($merchantId, 'places_text_search', 1, $cacheHit, $cacheKey);
+        }
+        return $result ?: null;
     }
 
     public function reverseGeocode(float $lat, float $lng): ?string

@@ -15,14 +15,14 @@ Rules:
 - Read only what the customer wrote in NEW MESSAGES. EARLIER CHAT and CURRENT DRAFT are context, e.g. to understand "yang tadi", "jadi 3 aja", "ganti".
 - items: every product the customer wants, changes or drops in the new messages.
   - catalogue_id: the id of the CATALOGUE entry that is clearly the same product (brand, size and unit must fit). Null when nothing fits, or when several entries fit equally well. Never guess.
-  - text: the product as the customer wrote it.
+  - text: the product as the customer wrote it, WITHOUT the quantity and the unit ("telur omega" for "telur omega 2 tray", "aqua galon" for "aqua glon 2").
   - quantity: the number of units (dua=2, setengah=0.5, selusin=12). Null when not said.
   - unit: the customer's unit word (galon, tabung, kg, tray, dus, pcs, karung) or null.
   - action: "add" for a product not in the draft yet; "set" when the customer changes the quantity of a product already in the draft, with the NEW TOTAL ("galonnya jadi 3" gives 3; "tambah 1 lagi" on a draft of 2 gives 3); "remove" when they drop one ("gasnya gak jadi").
   - When the new messages correct each other ("aqua 2" then "eh 3 deh"), give the final quantity.
 - replace_items: true only when the customer restates the whole order to replace the draft.
 - customer_name: only when the customer gives the name for the order ("atas nama Budi", "saya Rina"). Not their WhatsApp name.
-- address_text: a delivery address written as text (street, house number, blok, RT/RW, kampung, kelurahan, kecamatan, landmarks such as "depan masjid"). Null for a shared location or a maps link.
+- address_text: a delivery address written as text (street, house number, blok, RT/RW, kampung, kelurahan, kecamatan, landmarks such as "depan masjid"), also address details alone when the shop asked for them ("blok C7 no 4", "rumah pojok pagar hijau"). Null for a shared location or a maps link.
 - delivery_date: YYYY-MM-DD when the customer asks for a particular day ("besok", "lusa", "Sabtu", "tgl 12"), counted from TODAY. Null otherwise, also for "sekarang" or "hari ini".
 - payment_method: "cod" (bayar di tempat, cash, tunai, COD), "transfer" (transfer, TF, rekening), "qris" (QRIS, e-wallet, GoPay, OVO, DANA, ShopeePay). Also when the customer asks whether a method is possible ("bisa qris?"). Null when not said.
 - notes: instructions for the driver or the shop ("taruh di depan pagar", "telurnya yang besar", "antar sore"). Not the address.

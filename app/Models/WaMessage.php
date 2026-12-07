@@ -34,6 +34,32 @@ class WaMessage extends Model
         'resolved_at'  => 'datetime',
     ];
 
+    /** Message types that carry a file the admin can open */
+    public const MEDIA_TYPES = ['image', 'document', 'sticker', 'video'];
+
+    /**
+     * What the message says for a person reading the chat: the tapped button's text instead of
+     * "[interactive]", a caption or "Foto" for a photo, the shared place for a location.
+     */
+    public function displayText(): string
+    {
+        $p = $this->payload ?? [];
+        $type = (string) $this->type;
+        return match (true) {
+            $type === 'interactive' && $this->direction === 'inbound' => (string) ($p['interactive']['button_reply']['title']
+                ?? $p['interactive']['list_reply']['title'] ?? 'Tombol'),
+            $type === 'button' && $this->direction === 'inbound' => (string) ($p['button']['text'] ?? $this->body),
+            $type === 'location' && $this->direction === 'inbound' => '📍 Lokasi dibagikan' . (($p['location']['name'] ?? $p['location']['address'] ?? null)
+                ? ': ' . ($p['location']['name'] ?? $p['location']['address']) : ''),
+            $type === 'image' && $this->direction === 'inbound' => trim((string) ($p['image']['caption'] ?? '')) ?: '📷 Foto',
+            $type === 'document' && $this->direction === 'inbound' => '📄 ' . ($p['document']['filename'] ?? 'Dokumen'),
+            in_array($type, ['audio', 'voice'], true) => '🎤 Pesan suara',
+            $type === 'sticker' => 'Stiker',
+            $type === 'reaction' => (string) ($p['reaction']['emoji'] ?? 'Reaksi'),
+            default => (string) $this->body,
+        };
+    }
+
     public function order()
     {
         return $this->belongsTo(DeliveryOrder::class, 'order_id');

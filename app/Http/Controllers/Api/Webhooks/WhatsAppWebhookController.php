@@ -4,7 +4,6 @@ namespace App\Http\Controllers\Api\Webhooks;
 
 use App\Http\Controllers\Controller;
 use App\Jobs\CheckIntakeKeyword;
-use App\Jobs\ProcessIntake;
 use App\Models\Customer;
 use App\Models\Scopes\MerchantScope;
 use App\Models\TenantWaSetting;
@@ -13,6 +12,7 @@ use App\Models\WaConversation;
 use App\Models\WaIntake;
 use App\Models\WaMessage;
 use App\Services\Intake\IntakeEngine;
+use App\Services\Intake\IntakeScheduler;
 use App\Services\WhatsApp\PhoneNumber;
 use App\Services\WhatsApp\TrackingAutoReply;
 use App\Services\WhatsApp\TrackingKeywords;
@@ -175,7 +175,11 @@ class WhatsAppWebhookController extends Controller
 
             if ($intake = $this->openIntake($account, $conversation)) {
                 $message->update(['wa_intake_id' => $intake->id]);
-                ProcessIntake::dispatchAfterResponse($intake->id);
+                try {
+                    app(IntakeScheduler::class)->customerWrote($intake, $message); // answered after a natural delay
+                } catch (\Throwable $e) {
+                    report($e);
+                }
                 continue;
             }
 
@@ -191,7 +195,7 @@ class WhatsAppWebhookController extends Controller
             } catch (\Throwable $e) {
                 report($e); // the message is stored either way; Meta must still get its 200
             }
-            if (!$reply) {
+            if (!$reply && !$this->orderChange($conversation, $message)) {
                 $this->intakeKeyword($account, $conversation, $message);
             }
         }
@@ -205,6 +209,17 @@ class WhatsAppWebhookController extends Controller
         } catch (\Throwable $e) {
             report($e);
             return null;
+        }
+    }
+
+    /** A message about a chat order already made and not delivered: the admin is told, the order stays as it is */
+    private function orderChange(WaConversation $conversation, WaMessage $message): bool
+    {
+        try {
+            return app(IntakeEngine::class)->orderChange($conversation, $message);
+        } catch (\Throwable $e) {
+            report($e);
+            return false;
         }
     }
 
@@ -256,7 +271,7 @@ class WhatsAppWebhookController extends Controller
             try {
                 // Order via chat: "#order" starts the bot, "#bot" resumes it, "#stop" cancels; any other reply pauses it
                 if ($intakeId = app(IntakeEngine::class)->appReply($conversation, $echo)) {
-                    ProcessIntake::dispatchAfterResponse($intakeId, true);
+                    app(IntakeScheduler::class)->nudge(WaIntake::withoutGlobalScope(MerchantScope::class)->findOrFail($intakeId));
                 }
             } catch (\Throwable $e) {
                 report($e);

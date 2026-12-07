@@ -8,12 +8,17 @@ use App\Models\Customer;
 use App\Models\DeliveryOrder;
 use App\Models\Merchant;
 use App\Models\MerchantSetting;
+use App\Models\OrderLineItem;
+use App\Models\Route;
+use App\Models\RouteAssignment;
+use App\Models\RouteStop;
 use App\Models\Scopes\MerchantScope;
 use App\Models\User;
 use App\Models\WaConversation;
 use App\Models\WaIntake;
 use App\Models\WaMessage;
 use App\Services\Intake\Ai\OrderExtractor;
+use App\Services\Intake\IntakeReplies;
 use App\Services\OrderService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Http\Client\Request as HttpRequest;
@@ -22,6 +27,7 @@ use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Sleep;
 use Illuminate\Support\Str;
 use Tests\TestCase;
 
@@ -78,7 +84,8 @@ class WhatsAppIntakeTest extends TestCase
 
     private function shop(array $settings = [], string $phoneNumberId = '1111', string $secret = 'secret-a'): array
     {
-        [$merchant, $owner, $account] = $this->merchantWithWhatsApp($settings + ['auto_reply_enabled' => false, 'intake_enabled' => true], $phoneNumberId, $secret);
+        [$merchant, $owner, $account] = $this->merchantWithWhatsApp($settings + ['auto_reply_enabled' => false, 'intake_enabled' => true,
+            'intake_reply_delay_min' => 0, 'intake_reply_delay_max' => 0], $phoneNumberId, $secret); // answers at once (the delay has its own test)
         $account->update(['display_phone_number' => '+62 813-9999-0000']);
         $merchant->update(['company_name' => 'Toko Segar']);
         MerchantSetting::create(['merchant_id' => $merchant->id, 'depot_latitude' => self::DEPOT[0], 'depot_longitude' => self::DEPOT[1], 'max_delivery_radius_km' => 10]);
@@ -187,6 +194,8 @@ class WhatsAppIntakeTest extends TestCase
         $this->say('aqua galon 2 sama gas 3kg 1');
         $this->shareLocation(-6.9150, 107.7000);
         $this->tap('loc:yes', 'Benar');
+        $this->ai->will(['intent' => 'order', 'address_text' => 'Blok C7 No. 4, pagar hijau']);
+        $this->say('blok C7 no 4, pagar hijau');
         $this->ai->will(['intent' => 'order', 'customer_name' => 'Budi']);
         $this->say('atas nama Budi');
     }
@@ -211,13 +220,15 @@ class WhatsAppIntakeTest extends TestCase
         $this->toSummary($owner);
 
         $bot = $this->bot();
-        $this->assertStringContainsString('Saya asisten otomatis Toko Segar', $bot[0]);
-        $this->assertStringContainsString('Mau pesan apa saja', $bot[0]);
+        $this->assertSame('Halo kak 😊 Mau pesan apa kak?', $bot[0]); // the default greeting, no "asisten otomatis", no example
+        $this->assertStringNotContainsString('asisten otomatis', implode("\n", $bot));
         $this->assertStringContainsString('kirim lokasi', $bot[1]);
         $this->assertSame('location_request_message', WaMessage::withoutGlobalScope(MerchantScope::class)->where('event', 'intake_bot')->orderBy('id')->skip(1)->first()->payload['interactive']['type']);
         $this->assertStringContainsString('Jl. Contoh No. 1, Ujungberung', $bot[2]); // reverse geocoded
-        $this->assertStringContainsString('atas nama siapa', $bot[3]);
-        $summary = $bot[4];
+        $this->assertStringContainsString('Boleh ditambah detail alamatnya kak?', $bot[3]); // asked once after a shared location
+        $this->assertStringContainsString('atas nama siapa', $bot[4]);
+        $summary = $bot[5];
+        $this->assertStringContainsString("📍 Jl. Contoh No. 1, Ujungberung, Bandung\n🏠 Blok C7 No. 4, pagar hijau", $summary);
         $this->assertStringContainsString('Aqua Galon 19L (galon) × 2 — Rp 40.000', $summary);
         $this->assertStringContainsString('Gas Elpiji 3 kg (tabung) × 1 — Rp 22.000', $summary);
         $this->assertStringContainsString('Total: Rp 62.000', $summary);
@@ -237,18 +248,26 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame('Budi', $order->customer_name);
         $this->assertSame('081200001234', $order->customer_phone);
         $this->assertSame([['name' => 'Aqua Galon 19L (galon)', 'quantity' => 2], ['name' => 'Gas Elpiji 3 kg (tabung)', 'quantity' => 1]], $order->items);
+        $this->assertSame(['Jl. Contoh No. 1, Ujungberung, Bandung', 'Blok C7 No. 4, pagar hijau', 'Chat WhatsApp'],
+            [$order->delivery_address, $order->address_detail, $order->cashier_name]);
+        // the product lines with the price at order time
+        $lines = OrderLineItem::withoutGlobalScope(MerchantScope::class)->where('delivery_order_id', $order->id)->orderBy('position')->get();
+        $this->assertSame([['Aqua Galon 19L', 'galon', 2.0, 20000.0, 40000.0, 'chat'], ['Gas Elpiji 3 kg', 'tabung', 1.0, 22000.0, 22000.0, 'chat']],
+            $lines->map(fn ($l) => [$l->name, $l->unit, $l->quantity, $l->unit_price, $l->line_total, $l->source])->all());
+        $this->assertSame($order->customer_id, $lines->first()->customer_id);
         $this->assertSame('2026-12-07', $order->requested_delivery_date->format('Y-m-d'));
         $this->assertEqualsWithDelta(-6.9150, $order->delivery_latitude, 0.00001);
         $customer = Customer::withoutGlobalScope(MerchantScope::class)->findOrFail($order->customer_id);
-        $this->assertSame(['Budi', 'manual_pin'], [$customer->customer_name, $customer->location_source]);
+        $this->assertSame(['Budi', 'manual_pin', 'Jl. Contoh No. 1, Ujungberung, Bandung (Blok C7 No. 4, pagar hijau)'],
+            [$customer->customer_name, $customer->location_source, $customer->default_address]);
         $this->assertEqualsWithDelta(107.7000, $customer->default_longitude, 0.00001);
         $this->assertStringContainsString("No. {$order->order_number}", $this->lastBot());
         $this->assertSame($customer->id, $this->conversation()->customer_id);
 
-        // AI usage: 3 calls (the earlier "mau pesan", the products, the name), tracked per intake and per merchant
-        $this->assertSame(3, $intake->ai_calls);
-        $this->assertSame(3, AiUsageLog::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $intake->id)->count());
-        $this->assertEqualsWithDelta(3 * (1000 * 0.25 + 200 * 2) / 1_000_000, $intake->ai_cost_usd, 0.000001);
+        // AI usage: 4 calls (the earlier "mau pesan", the products, the details, the name), tracked per intake and per merchant
+        $this->assertSame(4, $intake->ai_calls);
+        $this->assertSame(4, AiUsageLog::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $intake->id)->count());
+        $this->assertEqualsWithDelta(4 * (1000 * 0.25 + 200 * 2) / 1_000_000, $intake->ai_cost_usd, 0.000001);
         // the earlier message was read when the intake started
         $this->assertSame(['halo kak mau pesan'], $this->ai->calls[0]['messages']);
         $this->assertSame('Toko Segar', $this->ai->calls[0]['shop']);
@@ -293,7 +312,10 @@ class WhatsAppIntakeTest extends TestCase
         $this->say('ya betul');
         $intake = $this->intake();
         $this->assertNotNull($intake->location_confirmed_at);
-        $this->assertSame(['sharelock', 'Jl. Melati No. 5 Ujungberung'], [$intake->location_source, $intake->address]); // the typed address, the shared pin
+        // the shared pin's address, and what the customer typed kept as the details (not asked again)
+        $this->assertSame(['sharelock', 'Jl. Contoh No. 1, Ujungberung, Bandung', 'Jl. Melati No. 5 Ujungberung'],
+            [$intake->location_source, $intake->address, $intake->address_detail]);
+        $this->assertStringNotContainsString('detail alamat', implode("\n", $this->bot()));
     }
 
     public function test_a_location_outside_the_radius_waits_for_the_admin_with_the_distance(): void
@@ -319,7 +341,7 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertStringContainsString('Masih dicek admin', $this->lastBot());
 
         $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/approve-area")->assertOk();
-        $this->assertStringContainsString('atas nama siapa', $this->lastBot()); // the bot goes on
+        $this->assertStringContainsString('Boleh ditambah detail alamatnya', $this->lastBot()); // the bot goes on: details after a shared location
         $this->assertSame('collecting', $this->intake()->status);
         $this->assertSame($calls, count($this->ai->calls));
     }
@@ -345,7 +367,7 @@ class WhatsAppIntakeTest extends TestCase
         $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/prices", ['prices' => [0 => 19000, 1 => 23000]])->assertOk();
 
         $this->assertSame('awaiting_confirmation', $this->intake()->status);
-        $this->assertStringContainsString('le minerale galon × 2 — Rp 38.000', $this->lastBot());
+        $this->assertStringContainsString('Le Minerale Galon × 2 — Rp 38.000', $this->lastBot()); // a clean name, not the raw words
         $this->assertStringContainsString('Total: Rp 61.000', $this->lastBot());
         $this->assertSame(['admin', 'admin'], array_column($this->intake()->items, 'price_source'));
     }
@@ -458,7 +480,7 @@ class WhatsAppIntakeTest extends TestCase
         }
         $intake = $this->intake();
         $this->assertSame(['handed_over', 'no_answer_items'], [$intake->status, $intake->handover_reason]);
-        $this->assertSame(3, substr_count(implode("\n", $this->bot()), 'Mau pesan apa saja')); // asked, then 2 retries
+        $this->assertSame(3, substr_count(implode("\n", $this->bot()), 'Mau pesan apa')); // asked, then 2 retries
         $this->assertStringContainsString('admin kami yang lanjut bantu', $this->lastBot());
         $alert = $this->alerts('intake_handover')->first();
         $this->assertStringContainsString('bot sudah 3x bertanya (items)', $alert->body);
@@ -474,9 +496,9 @@ class WhatsAppIntakeTest extends TestCase
         $this->say('ini bot ya? panggil bu aja');
 
         $said = implode("\n", $this->bot());
-        $this->assertStringContainsString('Saya asisten otomatis dari Toko Segar Bu', $said);
+        $this->assertStringContainsString('Iya Bu, kami sistem otomatis yang bantu toko Toko Segar mencatat pesanan 😊 Tapi admin toko standby kalau Ibu mau pesan langsung ke admin.', $said);
         $this->assertSame('bu', $this->intake()->salutation);
-        $this->assertStringContainsString('berapa jumlahnya Bu?', $this->lastBot());
+        $this->assertStringContainsString('Mau pesan apa Bu?', $this->lastBot());
 
         $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 1]) + ['salutation' => 'kak']);
         $this->say('galon 1 ya kak'); // the customer calling the shop "kak" keeps "Bu"
@@ -717,6 +739,256 @@ class WhatsAppIntakeTest extends TestCase
     private function later(int $minutes): void
     {
         $this->travel($minutes)->minutes();
+        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
+    }
+
+    // ── Polish after the live test ──
+
+    public function test_the_greeting_is_the_merchants_own_text(): void
+    {
+        [, $owner] = $this->shop(['intake_greeting' => 'Selamat datang di {shop} kak 🙏 Mau order apa?']);
+        $this->say('halo');
+        $this->ai->will(['intent' => 'smalltalk']);
+        $this->startOrder($owner);
+        $this->assertSame('Selamat datang di Toko Segar kak 🙏 Mau order apa?', $this->bot()[0]);
+    }
+
+    public function test_probing_about_the_bot_or_an_unanswerable_question_hands_over_with_the_cannot_answer_text(): void
+    {
+        [, $owner] = $this->shop(['intake_bot_reply' => 'Iya kak, ini sistem otomatis {shop} 😊']);
+        $this->say('halo');
+        $this->ai->will(['intent' => 'smalltalk']);
+        $this->startOrder($owner);
+        $this->ai->will(['intent' => 'question', 'asks_if_bot' => true]);
+        $this->say('ini bot ya?');
+        $this->assertStringContainsString('Iya kak, ini sistem otomatis Toko Segar 😊', implode("\n", $this->bot()));
+        $this->assertSame('collecting', $this->intake()->status);
+
+        $this->ai->will(['intent' => 'question', 'asks_if_bot' => true]);
+        $this->say('pakai AI apa? siapa yang bikin?');
+        $this->assertSame(['handed_over', 'bot_probe'], [$this->intake()->status, $this->intake()->handover_reason]);
+        $this->assertSame(IntakeReplies::DEFAULT_CANNOT_ANSWER, $this->lastBot());
+        $this->assertStringContainsString('"pakai AI apa? siapa yang bikin?"', $this->alerts('intake_handover')->first()->body);
+
+        // A question it cannot answer, in a new chat order
+        $this->say('kak');
+        $this->ai->will(['intent' => 'smalltalk']);
+        $this->startOrder($owner);
+        $this->ai->will(['intent' => 'question']);
+        $this->say('bisa kirim ke luar kota? ongkirnya berapa?');
+        $this->assertSame(['handed_over', 'cannot_answer'], [$this->intake()->status, $this->intake()->handover_reason]);
+        $this->assertSame(IntakeReplies::DEFAULT_CANNOT_ANSWER, $this->lastBot());
+    }
+
+    public function test_answers_come_after_the_natural_delay_with_typing_and_several_messages_are_answered_together(): void
+    {
+        [, $owner] = $this->shop(['intake_reply_delay_min' => 120, 'intake_reply_delay_max' => 120]);
+        Sleep::fake(syncWithCarbon: true);
+        $this->say('halo kak');
+        $this->ai->will(['intent' => 'smalltalk']);
+        $this->startOrder($owner); // the first answer waits as well
+        $this->assertSame([], $this->bot());
+        $this->worker(110); // 2 minutes after "halo kak" (written at the start)
+        $this->assertSame('Halo kak 😊 Mau pesan apa kak?', $this->lastBot());
+
+        $t0 = now();
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 2], ['catalogue_id' => $this->gas, 'text' => 'gas', 'quantity' => 1]));
+        $this->say('galon 2');
+        $this->worker(60);
+        $this->say('sama gas 1'); // still within the delay: answered together
+        $this->assertCount(1, $this->bot());
+        $this->worker(30); // picked up 40 s before it is due, it waits, shows "typing…" and answers on time
+        $this->assertCount(2, $this->bot());
+        $reply = WaMessage::withoutGlobalScope(MerchantScope::class)->where('event', 'intake_bot')->latest('id')->first();
+        $this->assertGreaterThanOrEqual(120, $t0->diffInSeconds($reply->created_at));
+        $this->assertSame(["galon 2\nsama gas 1"], end($this->ai->calls)['messages']); // one AI call for both
+        $this->assertCount(2, $this->intake()->items);
+        Http::assertSent(fn (HttpRequest $r) => ($r['typing_indicator']['type'] ?? null) === 'text' && ($r['status'] ?? null) === 'read');
+    }
+
+    public function test_unknown_items_get_a_clean_label_wait_for_the_admins_price_and_can_be_saved_as_products(): void
+    {
+        [$merchant, $owner] = $this->shop(['intake_transfer_enabled' => true, 'intake_bank_details' => 'BCA 1']);
+        Customer::create(['ulid' => (string) Str::ulid(), 'merchant_id' => $merchant->id, 'customer_name' => 'Bu Sari', 'phone' => '081200001234',
+            'default_address' => 'Jl. Mawar 3', 'default_latitude' => -6.912, 'default_longitude' => 107.695]);
+        $this->say('telur omega 2 tray');
+        $this->ai->will($this->items(['catalogue_id' => null, 'text' => 'telur omega 2 tray', 'quantity' => 2, 'unit' => 'tray']));
+        $this->startOrder($owner);
+        $this->tap('saved:yes');
+
+        $intake = $this->intake();
+        $this->assertSame('Telur Omega (tray)', $intake->items[0]['name']);
+        $this->assertSame(['awaiting_admin', 'price'], [$intake->status, $intake->admin_reason]);
+        $this->tap('pay:transfer'); // an old payment button does nothing while the price is missing
+        $this->ai->will(['intent' => 'order', 'payment_method' => 'transfer']);
+        $this->say('transfer aja ya');
+        $this->assertSame('awaiting_admin', $this->intake()->status);
+        $this->assertStringNotContainsString('Ringkasan', implode("\n", $this->bot()));
+        $this->assertStringNotContainsString('Pembayarannya mau pakai apa', implode("\n", $this->bot()));
+
+        $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/prices",
+            ['prices' => [0 => ['price' => 58000, 'name' => 'Telur Omega', 'unit' => 'tray', 'save_as_product' => true]]])->assertOk();
+        $this->assertStringContainsString('Telur Omega (tray) × 2 — Rp 116.000', $this->lastBot()); // transfer was chosen meanwhile
+        $unit = DB::table('product_units as u')->join('products as p', 'p.id', '=', 'u.product_id')->where('u.merchant_id', $merchant->id)
+            ->where('p.name', 'Telur Omega')->first(['u.id', 'u.unit_label', 'u.selling_price']);
+        $this->assertSame(['tray', 58000.0], [$unit->unit_label, (float) $unit->selling_price]);
+        $this->assertSame($unit->id, $this->intake()->items[0]['catalogue_id']); // known to the bot next time
+    }
+
+    public function test_a_message_about_an_order_already_made_alerts_the_admin_and_changes_nothing(): void
+    {
+        [, $owner] = $this->shop();
+        $this->toSummary($owner);
+        $this->say('ya');
+        $order = DeliveryOrder::withoutGlobalScope(MerchantScope::class)->findOrFail($this->intake()->order_id);
+        $calls = count($this->ai->calls);
+        $sent = count($this->bot());
+
+        $this->say('kalau belum diantar besok aja, telurnya tambah 1kg');
+        $this->assertSame($calls, count($this->ai->calls)); // no AI, no change
+        $this->assertEquals(62000, $order->fresh()->order_value);
+        $this->assertSame($order->items, $order->fresh()->items);
+        $alert = $this->alerts('intake_change')->first();
+        $this->assertStringContainsString("pesanan {$order->order_number}", $alert->body);
+        $this->assertStringContainsString('"kalau belum diantar besok aja, telurnya tambah 1kg"', $alert->body);
+        $this->assertStringContainsString('/orders?search=' . $order->order_number, $alert->url);
+        $this->assertSame(IntakeReplies::DEFAULT_CANNOT_ANSWER, $this->lastBot());
+
+        $this->say('oh iya sama gasnya 2 ya'); // the same request continues: no second alert or answer
+        $this->assertCount(1, $this->alerts('intake_change'));
+        $this->assertCount($sent + 1, $this->bot());
+        $this->say('makasih kak');
+        $this->assertCount(1, $this->alerts('intake_change'));
+    }
+
+    public function test_a_change_while_the_transfer_is_being_checked_goes_to_the_admin(): void
+    {
+        [, $owner] = $this->shop(['intake_transfer_enabled' => true, 'intake_bank_details' => 'BCA 1']);
+        $this->toSummary($owner);
+        $this->tap('pay:transfer');
+        $this->tap('confirm:yes');
+        $this->photo();
+        $calls = count($this->ai->calls);
+        $this->say('eh tambah gas 1 lagi ya kak');
+        $this->assertSame($calls, count($this->ai->calls));
+        $this->assertSame(['handed_over', 'order_change'], [$this->intake()->status, $this->intake()->handover_reason]);
+        $this->assertStringContainsString('"eh tambah gas 1 lagi ya kak"', $this->alerts('intake_change')->first()->body);
+    }
+
+    public function test_the_driver_sees_the_address_details(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $this->toSummary($owner);
+        $this->say('ya');
+        $order = DeliveryOrder::withoutGlobalScope(MerchantScope::class)->findOrFail($this->intake()->order_id);
+        $driverUser = User::factory()->create(['role' => 'driver', 'merchant_id' => $merchant->id]);
+        $driver = $this->driverFor($merchant, ['user_id' => $driverUser->id]);
+        $route = Route::create(['ulid' => (string) Str::ulid(), 'merchant_id' => $merchant->id, 'route_date' => today(), 'total_stops' => 1]);
+        $assignment = RouteAssignment::create(['route_id' => $route->id, 'driver_id' => $driver->id]);
+        RouteStop::create(['route_id' => $route->id, 'route_assignment_id' => $assignment->id, 'order_id' => $order->id, 'stop_sequence' => 1]);
+
+        $stop = $this->actingAs($driverUser)->getJson('/api/v1/driver/today')->assertOk()->json('data.stops.0.order');
+        $this->assertSame('Jl. Contoh No. 1, Ujungberung, Bandung', $stop['delivery_address']);
+        $this->assertSame('Detail alamat: Blok C7 No. 4, pagar hijau · Pesanan via WhatsApp.', $stop['delivery_notes']);
+        $this->assertSame('Pesanan via WhatsApp.', $order->fresh()->delivery_notes); // stored apart
+    }
+
+    public function test_silence_times_are_per_merchant(): void
+    {
+        [, $owner] = $this->shop(['intake_remind_minutes' => 5, 'intake_expire_minutes' => 12]);
+        $this->say('pesan galon');
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 1]));
+        $this->startOrder($owner);
+        $this->later(6);
+        $this->assertStringContainsString('pesanannya mau dilanjut?', $this->lastBot());
+        $this->later(7);
+        $this->assertSame('expired', $this->intake()->status);
+        $this->assertStringContainsString('tidak membalas 12 menit', $this->alerts('intake_expired')->first()->body);
+    }
+
+    public function test_cash_orders_show_in_the_cashier_report_and_both_tables_leave_out_cancelled_and_failed(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $this->toSummary($owner);
+        $this->say('ya');
+        DeliveryOrder::factory()->create(['merchant_id' => $merchant->id, 'cashier_name' => 'Chat WhatsApp', 'status' => 'cancelled',
+            'product_name' => 'x', 'order_value' => 99000, 'payment_method' => 'cash']);
+        $today = now()->format('Y-m-d');
+
+        $cashier = $this->actingAs($owner)->getJson("/api/v1/reports/cashier-summary?start_date={$today}&end_date={$today}")->assertOk()->json('data');
+        $this->assertSame([['Chat WhatsApp', 62000.0, 1]], array_map(fn ($r) => [$r['cashier_name'], (float) $r['total_cash'], $r['total_orders']], $cashier['rows']));
+        $this->assertSame(1, $cashier['excluded_orders']);
+        $this->assertSame(['cancelled', 'failed'], $cashier['excluded_statuses']);
+
+        $products = $this->actingAs($owner)->getJson("/api/v1/reports/product-summary?start_date={$today}&end_date={$today}")->assertOk()->json('data');
+        $this->assertSame([['Aqua Galon 19L', 'galon', 2, 40000], ['Gas Elpiji 3 kg', 'tabung', 1, 22000]], // from the stored lines, exact
+            array_map(fn ($r) => [$r['product'], $r['unit'], (int) $r['quantity'], (int) $r['value']], $products['rows']));
+        $this->assertSame(0, $products['unsplit']['orders']);
+    }
+
+    public function test_chat_orders_shows_tapped_buttons_photos_and_the_last_messages_with_the_waiting_time(): void
+    {
+        [, $owner] = $this->shop(['intake_transfer_enabled' => true, 'intake_bank_details' => 'BCA 1']);
+        $this->toSummary($owner);
+        $this->tap('pay:transfer', 'Transfer bank');
+        $this->tap('confirm:yes', 'Ya, pesan');
+        $this->photo();
+        $intake = $this->intake();
+
+        $messages = collect($this->actingAs($owner)->getJson("/api/v1/whatsapp/intakes/{$intake->ulid}")->assertOk()->json('data.messages'));
+        $this->assertContains('Ya, pesan', $messages->where('direction', 'inbound')->pluck('body'));
+        $this->assertNotContains('[interactive]', $messages->pluck('body'));
+        $photo = $messages->firstWhere('type', 'image');
+        $this->assertSame(['📷 Foto', true], [$photo['body'], $photo['has_media']]);
+        $this->assertNotNull($messages->firstWhere('type', 'location')['location']);
+        $this->assertSame('JPEG-BYTES', $this->actingAs($owner)->get("/api/v1/whatsapp/messages/{$photo['id']}/media")->assertOk()->streamedContent());
+
+        $this->travel(7)->minutes();
+        $this->say2('halo kak, mau tanya stok');
+        $chats = collect($this->actingAs($owner)->getJson('/api/v1/whatsapp/chats')->assertOk()->json('data.chats'));
+        $waiting = $chats->firstWhere('phone', '0812-0000-5678');
+        $this->assertSame(['halo kak, mau tanya stok'], array_column($waiting['messages'], 'body'));
+        $this->assertNotNull($waiting['waiting_since']);
+        $ours = $chats->firstWhere('phone', '0812-0000-1234');
+        $this->assertCount(3, $ours['messages']); // the last few, newest last
+        $this->assertSame(['📷 Foto'], array_values(array_column(array_filter($ours['messages'], fn ($m) => $m['direction'] === 'inbound'), 'body')));
+        $this->assertNull($ours['waiting_since']); // the bot answered
+
+        [, $other] = $this->shop([], '2222', 'secret-b');
+        $this->actingAs($other)->get("/api/v1/whatsapp/messages/{$photo['id']}/media")->assertNotFound();
+    }
+
+    public function test_a_changed_unanswered_time_applies_to_customers_already_waiting(): void
+    {
+        [$merchant, $owner] = $this->merchantWithWhatsApp(['auto_reply_enabled' => false, 'unanswered_minutes' => 10]);
+        $this->say('halo kak mau pesan');
+        $this->later(1);
+        $this->actingAs($owner)->putJson('/api/v1/whatsapp/settings', ['unanswered_minutes' => 5])->assertOk();
+        $this->later(3);
+        $this->assertCount(0, $this->alerts('unanswered'));
+        $this->later(2); // 5 minutes after the message
+        $this->assertCount(1, $this->alerts('unanswered'));
+
+        // Raised while waiting: the alert comes at the new time, not never
+        $this->say2('kak?');
+        $this->actingAs($owner)->putJson('/api/v1/whatsapp/settings', ['unanswered_minutes' => 20])->assertOk();
+        $this->later(6);
+        $this->assertCount(1, $this->alerts('unanswered'));
+        $this->later(15);
+        $this->assertCount(2, $this->alerts('unanswered'));
+    }
+
+    /** A second customer number (another chat) */
+    private function say2(string $text): void
+    {
+        $message = ['from' => '6281200005678', 'id' => 'wamid.IN' . uniqid('', true), 'timestamp' => (string) now()->timestamp, 'type' => 'text', 'text' => ['body' => $text]];
+        $this->webhook('messages', ['contacts' => [['wa_id' => '6281200005678', 'profile' => ['name' => 'Dewi']]], 'messages' => [$message]]);
+    }
+
+    /** The cron's queue worker after some seconds (delayed answers on the database queue) */
+    private function worker(int $seconds): void
+    {
+        $this->travel($seconds)->seconds();
         Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
     }
 }

@@ -21,9 +21,14 @@ class ReportController extends Controller
         $startDate  = $request->start_date ?? now()->format('Y-m-d');
         $endDate    = $request->end_date ?? now()->format('Y-m-d');
 
-        $rows = DeliveryOrder::where('merchant_id', $merchantId)
+        // Cancelled and failed orders are not sales: left out here as in the product summary, and counted apart
+        $base = DeliveryOrder::where('merchant_id', $merchantId)
             ->whereNotNull('cashier_name')
-            ->whereBetween(DB::raw('DATE(order_created_at)'), [$startDate, $endDate])
+            ->whereBetween(DB::raw('DATE(order_created_at)'), [$startDate, $endDate]);
+        $excluded = (clone $base)->whereIn('status', ProductSalesSummary::EXCLUDED_STATUSES)->count();
+
+        $rows = (clone $base)
+            ->whereNotIn('status', ProductSalesSummary::EXCLUDED_STATUSES)
             ->select(
                 'cashier_name',
                 DB::raw("SUM(CASE WHEN payment_method = 'cash' THEN order_value ELSE 0 END) as total_cash"),
@@ -46,9 +51,11 @@ class ReportController extends Controller
 
         return response()->json([
             'data' => [
-                'start_date' => $startDate,
-                'end_date'   => $endDate,
-                'rows'       => $rows,
+                'start_date'        => $startDate,
+                'end_date'          => $endDate,
+                'rows'              => $rows,
+                'excluded_statuses' => ProductSalesSummary::EXCLUDED_STATUSES,
+                'excluded_orders'   => $excluded,
             ],
         ]);
     }

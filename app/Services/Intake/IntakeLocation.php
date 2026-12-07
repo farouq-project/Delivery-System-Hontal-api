@@ -21,23 +21,75 @@ class IntakeLocation
         private readonly GoogleMapsLinkService $links,
     ) {}
 
+    /** Google result types that only name an area (a city, district, postcode): never a delivery point */
+    public const AREA_TYPES = ['country', 'administrative_area_level_1', 'administrative_area_level_2', 'administrative_area_level_3',
+                               'administrative_area_level_4', 'locality', 'postal_code', 'colloquial_area', 'political'];
+
     /**
-     * A typed address: the candidate and whether it is precise enough to propose as a pin (a house,
-     * a building or a numbered street address). Vaguer results are not trusted at all.
+     * A typed address: a point to propose as a pin, which the customer then confirms. Google is
+     * asked with a bias towards the merchant's area; a house, an interpolated street address or a
+     * street / complex centre (ROOFTOP, RANGE_INTERPOLATED, GEOMETRIC_CENTER) counts, a city or
+     * district alone does not. Nothing usable: Places text search. The point must lie inside the
+     * service area (no radius set: within 50 km), else the customer is asked for a shared location.
      *
-     * @return array{address: string, latitude: float, longitude: float, precise: bool}|null
+     * @return array{address: string, latitude: float, longitude: float, precise: bool, via: string}|null
      */
     public function geocode(string $address, int $merchantId): ?array
     {
-        $r = $this->geocoder->geocodeDetailed($address, $merchantId);
-        if (!$r) {
-            return null;
+        // "… no 6 kak": a word addressed to the shop is not part of the address
+        $address = trim(preg_replace('/[\s,.!]+(kak|ka|kk|kakak|min|mas|mba|mbak|ya|yaa|ok|oke|dong|nya)?[\s,.!🙏😊]*$/iu', '', trim($address))) ?: $address;
+        $center = self::center($merchantId);
+        $fallback = null;
+        // As typed first; biased to the merchant's area only when that finds nothing usable there
+        foreach (array_unique([null, $center ? self::bounds($center) : null]) as $bounds) {
+            $r = $this->geocoder->geocodeDetailed($address, $merchantId, $bounds);
+            if ($r && self::pinnable($r) && self::inArea($merchantId, (float) $r['latitude'], (float) $r['longitude'])) {
+                return ['address' => $r['formatted_address'], 'latitude' => (float) $r['latitude'], 'longitude' => (float) $r['longitude'], 'precise' => true, 'via' => 'geocoding'];
+            }
+            $fallback ??= $r;
         }
-        $precise = !$r['partial_match'] && (
-            in_array($r['location_type'], config('intake.precise_location_types'), true)
-            || array_intersect($r['types'], config('intake.precise_result_types'))
-        );
-        return ['address' => $r['formatted_address'], 'latitude' => (float) $r['latitude'], 'longitude' => (float) $r['longitude'], 'precise' => (bool) $precise];
+        $p = $this->geocoder->placeSearch($address, $merchantId, $center);
+        if ($p && ($p['types'] === [] || array_diff($p['types'], self::AREA_TYPES) !== []) && self::inArea($merchantId, $p['latitude'], $p['longitude'])) {
+            return ['address' => $p['formatted_address'], 'latitude' => $p['latitude'], 'longitude' => $p['longitude'], 'precise' => true, 'via' => 'places'];
+        }
+        return $fallback ? ['address' => $fallback['formatted_address'], 'latitude' => (float) $fallback['latitude'],
+                            'longitude' => (float) $fallback['longitude'], 'precise' => false, 'via' => 'geocoding'] : null;
+    }
+
+    /** A geocoding result precise enough to put a pin on (the customer still confirms it) */
+    public static function pinnable(array $r): bool
+    {
+        return in_array($r['location_type'] ?? null, ['ROOFTOP', 'RANGE_INTERPOLATED', 'GEOMETRIC_CENTER'], true)
+            && array_diff($r['types'] ?? [], self::AREA_TYPES) !== [];
+    }
+
+    /** Inside the delivery radius from the nearest depot or branch; without a radius, within 50 km */
+    public static function inArea(int $merchantId, float $lat, float $lng): bool
+    {
+        $area = self::serviceArea($merchantId, $lat, $lng);
+        return $area['radius'] !== null ? $area['inside'] : ($area['km'] === null || $area['km'] <= 50);
+    }
+
+    /** The merchant's depot (or first active depot / branch) as [lat, lng] */
+    public static function center(int $merchantId): ?array
+    {
+        $s = MerchantSetting::withoutGlobalScopes()->where('merchant_id', $merchantId)->first(['depot_latitude', 'depot_longitude']);
+        if ($s?->depot_latitude && $s?->depot_longitude) {
+            return [(float) $s->depot_latitude, (float) $s->depot_longitude];
+        }
+        $d = Depot::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->where('is_active', true)->whereNotNull('latitude')->first(['latitude', 'longitude']);
+        if ($d) {
+            return [(float) $d->latitude, (float) $d->longitude];
+        }
+        $b = MerchantBranch::withoutGlobalScopes()->where('merchant_id', $merchantId)->where('is_active', true)->whereNotNull('depot_latitude')->first(['depot_latitude', 'depot_longitude']);
+        return $b ? [(float) $b->depot_latitude, (float) $b->depot_longitude] : null;
+    }
+
+    /** About 25 km around a point, as the Geocoding API's "bounds" bias */
+    public static function bounds(array $center): string
+    {
+        [$lat, $lng] = $center;
+        return sprintf('%.5f,%.5f|%.5f,%.5f', $lat - 0.23, $lng - 0.23, $lat + 0.23, $lng + 0.23);
     }
 
     public function reverse(float $lat, float $lng): ?string

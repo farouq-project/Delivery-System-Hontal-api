@@ -3,7 +3,6 @@
 namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
-use App\Jobs\ProcessIntake;
 use App\Models\AiUsageLog;
 use App\Models\Customer;
 use App\Models\DeliveryOrder;
@@ -15,8 +14,11 @@ use App\Models\WaIntake;
 use App\Models\WaMessage;
 use App\Services\Intake\IntakeEngine;
 use App\Services\Intake\IntakeException;
+use App\Services\Intake\IntakeScheduler;
+use App\Models\WaAccount;
 use App\Services\WhatsApp\PhoneNumber;
 use App\Services\WhatsApp\UnansweredWatcher;
+use App\Services\WhatsApp\WhatsAppClient;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
@@ -58,10 +60,10 @@ class WhatsAppIntakeController extends Controller
             ->where('wa_conversation_id', $i->wa_conversation_id)
             ->where(fn ($q) => $q->where('wa_intake_id', $i->id)->orWhere(fn ($q) => $q->where('event', 'app_reply')
                 ->where('created_at', '>=', $i->created_at)->when($i->closed_at, fn ($q) => $q->where('created_at', '<=', $i->closed_at))))
-            ->orderBy('id')->limit(200)->get(['id', 'direction', 'event', 'type', 'body', 'status', 'created_at']);
+            ->orderBy('id')->limit(200)->get();
 
         return response()->json(['data' => $this->row($i) + [
-            'messages' => $messages,
+            'messages' => $messages->map(fn (WaMessage $m) => self::chatRow($m))->values(),
             'timezone' => UnansweredWatcher::timezone((int) $i->merchant_id),
         ]]);
     }
@@ -77,15 +79,20 @@ class WhatsAppIntakeController extends Controller
         $customers = Customer::withoutGlobalScope(MerchantScope::class)->whereIn('id', $chats->pluck('customer_id')->filter())->pluck('customer_name', 'id');
         $intakes = WaIntake::withoutGlobalScope(MerchantScope::class)->whereIn('wa_conversation_id', $chats->pluck('id'))
             ->whereNotIn('status', WaIntake::CLOSED)->get()->keyBy('wa_conversation_id');
-        $last = WaMessage::withoutGlobalScope(MerchantScope::class)->whereIn('id', WaMessage::withoutGlobalScope(MerchantScope::class)
-            ->whereIn('wa_conversation_id', $chats->pluck('id'))->where('direction', 'inbound')->selectRaw('MAX(id)')->groupBy('wa_conversation_id'))
-            ->get(['wa_conversation_id', 'body'])->keyBy('wa_conversation_id');
+        // The last few messages of each chat (customer, bot and admin), newest last
+        $recent = WaMessage::withoutGlobalScope(MerchantScope::class)->whereIn('wa_conversation_id', $chats->pluck('id'))
+            ->where(fn ($q) => $q->where('direction', 'inbound')->orWhereIn('event', ['intake_bot', 'app_reply', 'reply', 'auto_reply']))
+            ->where('created_at', '>=', now()->subDays(3))->orderByDesc('id')->limit(600)->get()
+            ->groupBy('wa_conversation_id')->map(fn ($rows) => $rows->take(3)->reverse()->values());
 
         return response()->json(['data' => [
             'chats' => $chats->map(fn (WaConversation $c) => [
                 'id' => $c->id, 'name' => $customers[$c->customer_id] ?? $c->profile_name, 'is_customer' => (bool) $c->customer_id,
                 'phone' => PhoneNumber::display($c->wa_id), 'last_inbound_at' => $c->last_inbound_at, 'window_open' => $c->windowOpen(),
-                'last_message' => $last[$c->id]->body ?? null,
+                'last_message' => ($recent[$c->id] ?? collect())->where('direction', 'inbound')->last()?->displayText(),
+                'messages' => ($recent[$c->id] ?? collect())->map(fn (WaMessage $m) => self::chatRow($m))->values(),
+                // Waiting for a reply since: the unanswered stretch, or the customer's message when it is the last one
+                'waiting_since' => $c->unanswered_since ?? (($recent[$c->id] ?? collect())->last()?->direction === 'inbound' ? $c->last_inbound_at : null),
                 'intake' => isset($intakes[$c->id]) ? ['id' => $intakes[$c->id]->ulid, 'status' => $intakes[$c->id]->status] : null,
             ])->values(),
             'enabled' => TenantWaSetting::forMerchant($merchantId)->intakes(),
@@ -102,14 +109,25 @@ class WhatsAppIntakeController extends Controller
         } catch (IntakeException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
         }
-        ProcessIntake::dispatchAfterResponse($intake->id);
+        app(IntakeScheduler::class)->nudge($intake); // the first answer, after the natural delay
         return response()->json(['data' => $this->row($intake)], 201);
     }
 
     public function setPrices(Request $request, string $intake): JsonResponse
     {
         $i = $this->find($request, $intake);
-        $data = $request->validate(['prices' => 'required|array|min:1', 'prices.*' => 'required|numeric|min:1|max:100000000']);
+        // Each price is a number, or {price, name, unit, save_as_product} to name the item and keep it in the catalogue
+        $data = $request->validate([
+            'prices' => 'required|array|min:1', 'prices.*' => 'required',
+            'prices.*.price' => 'sometimes|numeric|min:1|max:100000000', 'prices.*.name' => 'sometimes|nullable|string|max:120',
+            'prices.*.unit' => 'sometimes|nullable|string|max:30', 'prices.*.save_as_product' => 'sometimes|boolean',
+        ]);
+        foreach ($data['prices'] as $entry) {
+            $price = is_array($entry) ? ($entry['price'] ?? null) : $entry;
+            if (!is_numeric($price) || $price < 1 || $price > 100000000) {
+                return response()->json(['message' => 'Every price must be above zero.', 'errors' => ['prices' => ['Every price must be above zero.']]], 422);
+            }
+        }
         return $this->act(fn () => $this->engine->setPrices($i, $data['prices']), $i);
     }
 
@@ -131,7 +149,7 @@ class WhatsAppIntakeController extends Controller
         $i = $this->find($request, $intake);
         $response = $this->act(fn () => $this->engine->resume($i), $i);
         if ($response->status() === 200) {
-            ProcessIntake::dispatchAfterResponse($i->id, true);
+            app(IntakeScheduler::class)->nudge($i->fresh());
         }
         return $response;
     }
@@ -140,6 +158,39 @@ class WhatsAppIntakeController extends Controller
     {
         $i = $this->find($request, $intake);
         return $this->act(fn () => $this->engine->cancelByAdmin($i), $i);
+    }
+
+    /**
+     * A photo or file a customer sent in a chat (thumbnails in Chat orders). Downloaded from
+     * WhatsApp the first time and kept privately; a payment proof is already stored.
+     */
+    public function media(Request $request, WaMessage $message, WhatsAppClient $client): Response
+    {
+        abort_unless((int) $message->merchant_id === $this->merchantId($request), 404);
+        abort_unless($message->direction === 'inbound' && in_array($message->type, WaMessage::MEDIA_TYPES, true), 404);
+        $disk = Storage::disk(config('intake.proof_disk', 'local'));
+        $proof = WaIntake::withoutGlobalScope(MerchantScope::class)->where('payment_proof_message_id', $message->id)->value('payment_proof_path');
+        if ($proof && $disk->exists($proof)) {
+            return $disk->response($proof, null, ['Cache-Control' => 'private, max-age=3600']);
+        }
+        $stored = collect($disk->files("wa-media/{$message->merchant_id}"))->first(fn ($f) => str_starts_with(basename($f), "{$message->id}."));
+        if (!$stored) {
+            $mediaId = ($message->payload ?? [])[$message->type]['id'] ?? null;
+            $account = WaAccount::withoutGlobalScope(MerchantScope::class)->find($message->wa_account_id);
+            abort_unless($mediaId && $account, 404, 'No file for this message.');
+            try {
+                $file = $client->downloadMedia($account, (string) $mediaId);
+            } catch (\Throwable $e) {
+                abort(404, 'The file is no longer available from WhatsApp.');
+            }
+            $ext = match (true) {
+                str_contains($file['mime'], 'png') => 'png', str_contains($file['mime'], 'pdf') => 'pdf', str_contains($file['mime'], 'webp') => 'webp',
+                str_contains($file['mime'], 'mp4') => 'mp4', default => 'jpg',
+            };
+            $stored = "wa-media/{$message->merchant_id}/{$message->id}.{$ext}";
+            $disk->put($stored, $file['body']);
+        }
+        return $disk->response($stored, null, ['Cache-Control' => 'private, max-age=3600']);
     }
 
     /** The transfer proof photo the customer sent */
@@ -183,6 +234,18 @@ class WhatsAppIntakeController extends Controller
         ];
     }
 
+    /** A message as Chat orders shows it: readable text, and whether there is a photo or file to open */
+    public static function chatRow(WaMessage $m): array
+    {
+        $location = $m->type === 'location' ? (($m->payload ?? [])['location'] ?? null) : null;
+        return [
+            'id' => $m->id, 'direction' => $m->direction, 'event' => $m->event, 'type' => $m->type,
+            'body' => $m->displayText(), 'status' => $m->status, 'created_at' => $m->created_at,
+            'has_media' => $m->direction === 'inbound' && in_array($m->type, WaMessage::MEDIA_TYPES, true),
+            'location' => isset($location['latitude'], $location['longitude']) ? ['latitude' => $location['latitude'], 'longitude' => $location['longitude']] : null,
+        ];
+    }
+
     private function row(WaIntake $i): array
     {
         $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($i->wa_conversation_id);
@@ -198,7 +261,7 @@ class WhatsAppIntakeController extends Controller
             'window_open' => (bool) $conversation?->windowOpen(),
             'items' => array_values($i->items ?? []), 'total' => $i->total, 'notes' => $i->notes,
             'salutation' => $i->salutation,
-            'address' => $i->address, 'latitude' => $i->latitude, 'longitude' => $i->longitude, 'location_source' => $i->location_source,
+            'address' => $i->address, 'address_detail' => $i->address_detail, 'latitude' => $i->latitude, 'longitude' => $i->longitude, 'location_source' => $i->location_source,
             'location_confirmed' => (bool) $i->location_confirmed_at, 'distance_km' => $i->distance_km,
             'out_of_area' => $i->out_of_area, 'area_approved' => (bool) $i->area_approved_at,
             'delivery_date' => $i->delivery_date?->format('Y-m-d'), 'delivery_date_requested' => $i->delivery_date_requested,

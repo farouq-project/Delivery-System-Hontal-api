@@ -19,6 +19,7 @@ use App\Models\User;
 use App\Services\Geocoding\GoogleGeocodingService;
 use App\Services\KirimBatchService;
 use App\Services\KirimCreditService;
+use App\Services\Orders\OrderLines;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
@@ -402,6 +403,11 @@ class PosTransactionService
             'order_created_at'         => now(),
             'created_by'               => $user->id,
         ]);
+        OrderLines::write($order, array_map(fn ($l) => [
+            'name' => $l['product']->name, 'unit' => $l['unit']->unit_label, 'quantity' => $l['qty'],
+            'unit_price' => $l['unit_price'], 'line_total' => $l['subtotal'],
+            'product_id' => $l['product']->id, 'product_unit_id' => $l['unit']->id,
+        ], $lines), 'pos');
 
         // Same delivery-credit usage tracking as OrderController::store.
         $subscription = MerchantSubscription::where('merchant_id', $merchantId)

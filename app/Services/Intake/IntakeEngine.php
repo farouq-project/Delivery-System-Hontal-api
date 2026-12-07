@@ -8,6 +8,8 @@ use App\Models\Customer;
 use App\Models\DeliveryOrder;
 use App\Models\Merchant;
 use App\Models\MerchantSubscription;
+use App\Models\Product;
+use App\Models\ProductUnit;
 use App\Models\Scopes\MerchantScope;
 use App\Models\TenantWaSetting;
 use App\Models\User;
@@ -20,7 +22,9 @@ use App\Services\Intake\Ai\AiException;
 use App\Services\Intake\Ai\Extraction;
 use App\Services\Intake\Ai\OrderExtractor;
 use App\Services\Intake\Ai\Usage;
+use App\Services\Orders\OrderLines;
 use App\Services\Payments\PaymentGateways;
+use App\Services\WhatsApp\Pleasantries;
 use App\Services\WhatsApp\PhoneNumber;
 use App\Services\WhatsApp\TrackingAutoReply;
 use App\Services\WhatsApp\UnansweredWatcher;
@@ -49,6 +53,11 @@ use Illuminate\Support\Str;
  * - Cash on delivery creates the order at once; a transfer waits for the payment-proof photo
  *   and an admin marking it paid; an online payment waits for the gateway's notification.
  * - The order is an ordinary order: notifications, tracking and alerts work as for any other.
+ *   It is filed under the cashier "Chat WhatsApp" and its product lines are stored with prices.
+ * - Answers go out after a natural delay (IntakeScheduler). Asked whether it is a bot, it says
+ *   so; asked again, or asked something it cannot answer, it hands the chat to the admin.
+ * - A message about an order already made (e.g. "tambah 1 kg") never changes it: the admin is
+ *   alerted with the request and the order.
  */
 class IntakeEngine
 {
@@ -59,12 +68,15 @@ class IntakeEngine
         'saved_address' => 'Deliver to your usual address? (yes/no)', 'name' => 'Whose name is the order under?',
         'payment' => 'How would you like to pay?', 'confirm' => 'Is this order summary right? (yes/no)',
         'change' => 'What would you like to change?', 'payment_proof' => 'Please send the transfer proof photo.',
+        'address_detail' => 'Please add address details: block / house number and a landmark.',
     ];
 
     private const HANDOVER_REASONS = [
         'customer_asked' => 'pelanggan minta dibantu admin', 'ai_error' => 'bot gagal membaca pesan (AI tidak bisa dihubungi)',
         'budget' => 'batas biaya AI bulan ini sudah tercapai', 'payment_link_failed' => 'link pembayaran online gagal dibuat',
         'window_closed' => 'jendela 24 jam WhatsApp sudah tertutup',
+        'bot_probe' => 'pelanggan terus bertanya soal sistem / bot', 'cannot_answer' => 'pelanggan bertanya hal yang tidak bisa dijawab bot',
+        'order_change' => 'pelanggan minta perubahan untuk pesanan yang sudah dibuat',
     ];
 
     // State of one processing run
@@ -86,6 +98,7 @@ class IntakeEngine
         private readonly IntakeMessenger $send,
         private readonly AdminAlerts $alerts,
         private readonly WhatsAppClient $client,
+        private readonly IntakeScheduler $scheduler,
     ) {}
 
     // ───────────────────────────── Starting ─────────────────────────────
@@ -187,7 +200,7 @@ class IntakeEngine
         }
         $log->update(['wa_intake_id' => $intake->id]);
         $this->count($intake, $x->usage);
-        $this->process($intake->id);
+        $this->scheduler->nudge($intake);
     }
 
     // ───────────────────────────── Processing ─────────────────────────────
@@ -212,6 +225,32 @@ class IntakeEngine
         }
     }
 
+    /** The delayed answer is due (SendIntakeReply): reads everything that came in meanwhile and answers once */
+    public function processDue(int $intakeId): void
+    {
+        $lock = Cache::lock("wa-intake:{$intakeId}", 180);
+        try {
+            $lock->block(90);
+        } catch (\Throwable) {
+            return;
+        }
+        try {
+            $intake = WaIntake::withoutGlobalScope(MerchantScope::class)->find($intakeId);
+            if (!$intake?->reply_due_at) {
+                return; // answered by another run
+            }
+            $nudge = (bool) $intake->reply_nudge;
+            $intake->update(['reply_due_at' => null, 'reply_nudge' => false]);
+            if ($intake->status === 'handed_over' && $intake->handover_reason === 'order_change') {
+                $this->orderChangeReply($intake);
+                return;
+            }
+            $this->run($intakeId, $nudge);
+        } finally {
+            $lock->release();
+        }
+    }
+
     private function run(int $intakeId, bool $nudge): void
     {
         $intake = WaIntake::withoutGlobalScope(MerchantScope::class)->find($intakeId);
@@ -224,7 +263,7 @@ class IntakeEngine
         }
         $this->fresh();
         $this->prefix = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $intake->id)->where('event', 'intake_bot')->exists()
-            ? null : $this->replies($intake)->hello();
+            ? null : $this->replies($intake)->hello(); // replaced by the full greeting when the first question is "what to order"
 
         $messages = WaMessage::withoutGlobalScope(MerchantScope::class)
             ->where('wa_conversation_id', $intake->wa_conversation_id)->where('direction', 'inbound')
@@ -242,7 +281,8 @@ class IntakeEngine
             $this->advance($intake);
         }
         if ($this->prefix !== null && $intake->isOpen()) {
-            $this->say($intake, $this->prefix); // the greeting, when nothing else was said
+            $this->prefix = null;
+            $this->say($intake, $this->replies($intake)->greeting()); // nothing else was said
         }
         $this->waitForCustomer($intake);
     }
@@ -321,8 +361,16 @@ class IntakeEngine
             $this->answer($intake, $yes);
             return;
         }
-        if ($intake->status === 'payment_review') {
-            return; // waits for the admin; advance() says so
+        if ($intake->status === 'payment_review' || ($intake->status === 'awaiting_payment' && $intake->payment_method === 'gateway')) {
+            if (Pleasantries::needsReply('text', $text)) {
+                // The total is being paid or checked: no automatic change; the admin answers
+                $this->handover($intake, 'order_change', $this->replies($intake)->cannotAnswer(), '"' . Str::limit($text, 300) . '"');
+            }
+            return;
+        }
+        if ($intake->pending_question === 'address_detail' && ($no = QuickReply::yesNo($text)) === false) {
+            $this->addressDetail($intake, null); // "gak ada": no details
+            return;
         }
         $x = $this->extract($intake, [$text]);
         if ($x) {
@@ -339,7 +387,16 @@ class IntakeEngine
             $intake->update(['salutation' => $x->salutation]);
         }
         if ($x->asksIfBot) {
+            $asked = (int) (($intake->retries ?? [])['bot_asked'] ?? 0) + 1;
+            $intake->update(['retries' => ['bot_asked' => $asked] + ($intake->retries ?? [])]);
+            if ($asked > 1) { // still probing about the system: a person answers
+                $this->handover($intake, 'bot_probe', $this->replies($intake)->cannotAnswer(), '"' . Str::limit($text, 300) . '"');
+                return;
+            }
             $this->say($intake, $this->replies($intake)->botDisclosure());
+            if ($x->intent !== 'order' && !$x->items) {
+                $this->chatty = true;
+            }
         }
         if ($x->wantsHuman) {
             $this->handover($intake, 'customer_asked');
@@ -357,14 +414,22 @@ class IntakeEngine
                 }
                 break;
             case 'question':
-                $this->say($intake, $this->replies($intake)->forwardQuestion());
-                $this->alert($intake, 'intake_question', 'Pertanyaan pelanggan perlu dibalas', '"' . Str::limit((string) $last?->body, 200) . '" (bot tetap melanjutkan pesanan)');
+                if (!$x->asksIfBot) { // a question the bot cannot answer: the admin takes over
+                    $this->handover($intake, 'cannot_answer', $this->replies($intake)->cannotAnswer(), '"' . Str::limit($text, 300) . '"');
+                    return;
+                }
                 break;
             case 'smalltalk':
                 $this->chatty = true;
                 break;
         }
 
+        if ($intake->pending_question === 'address_detail') {
+            $detail = $x->addressText ?? (!$x->items && !$x->paymentMethod && !$x->deliveryDate && !$x->customerName
+                && in_array($x->intent, ['order', 'other'], true) ? Str::limit($text, 300, '') : null);
+            $x = new Extraction(...(['addressText' => null] + $this->extractionArgs($x)));
+            $this->addressDetail($intake, $detail);
+        }
         $changed = $this->applyFields($intake, $x);
         $yesNo = in_array($intake->pending_question, ['confirm', 'location_confirm', 'saved_address'], true);
         if ($x->intent === 'confirm' && $yesNo && !$changed) {
@@ -443,7 +508,7 @@ class IntakeEngine
             $priced = $entry && $entry['price'] > 0;
             $list[] = [
                 'catalogue_id' => $entry['id'] ?? null, 'product_id' => $entry['product_id'] ?? null,
-                'name' => $entry ? $entry['name'] : Str::limit($it['text'], 100, ''), 'text' => Str::limit($it['text'], 100, ''),
+                'name' => $entry ? $entry['name'] : self::label($it['text'], $it['unit']), 'text' => Str::limit($it['text'], 100, ''),
                 'unit' => $entry['unit'] ?? $it['unit'], 'quantity' => $qty,
                 'unit_price' => $priced ? $entry['price'] : null, 'price_source' => $priced ? 'catalogue' : null,
             ];
@@ -475,7 +540,7 @@ class IntakeEngine
 
     private function typedAddress(WaIntake $intake, string $text): void
     {
-        $intake->update(['address' => Str::limit($text, 500, '')]);
+        $intake->update(['address_detail' => Str::limit($text, 500, '')]); // the customer's words: house number, block, landmark
         $geo = $this->location->geocode($text, (int) $intake->merchant_id);
         if ($geo && $geo['precise']) {
             $this->candidate($intake, $geo['latitude'], $geo['longitude'], 'geocoded', $geo['address']);
@@ -497,7 +562,7 @@ class IntakeEngine
         $intake->update([
             'latitude' => $lat, 'longitude' => $lng, 'location_source' => $source, 'location_confirmed_at' => null,
             'distance_km' => null, 'out_of_area' => false, 'area_approved_at' => null, 'pending_question' => 'location_confirm',
-            'address' => $source === 'geocoded' ? $intake->address : ($intake->address ?: $label),
+            'address' => Str::limit((string) $label, 500, ''), // the map address
         ]);
         $r = $this->replies($intake);
         if ($source === 'geocoded') {
@@ -520,6 +585,14 @@ class IntakeEngine
     }
 
     // ───────────────────────────── Answers ─────────────────────────────
+
+    /** The details after a shared location (asked once); null when the customer has none */
+    private function addressDetail(WaIntake $intake, ?string $detail): void
+    {
+        $intake->update(['address_detail' => $detail ? Str::limit($detail, 500, '') : $intake->address_detail, 'pending_question' => null,
+                         'retries' => ['detail_asked' => 1] + ($intake->retries ?? [])]);
+        $this->changed = true;
+    }
 
     /** A yes/no to the question the bot is waiting on */
     private function answer(WaIntake $intake, bool $yes): void
@@ -707,6 +780,10 @@ class IntakeEngine
         if ($intake->out_of_area && !$intake->area_approved_at) {
             return 'area';
         }
+        if (in_array($intake->location_source, ['sharelock', 'maps_link'], true) && !$intake->address_detail
+            && empty(($intake->retries ?? [])['detail_asked'])) {
+            return 'address_detail';
+        }
         if (!$intake->customer_id && !$intake->customer_name) {
             return 'name';
         }
@@ -734,7 +811,12 @@ class IntakeEngine
         $this->asked = $step;
         switch ($step) {
             case 'items':
-                $this->say($intake, $r->askItems());
+                if ($this->prefix !== null) { // the first message: the merchant's greeting asks what to order
+                    $this->prefix = null;
+                    $this->say($intake, $r->greeting());
+                } else {
+                    $this->say($intake, $r->askItems());
+                }
                 break;
             case 'quantity':
                 $item = collect($intake->items)->first(fn ($it) => $it['quantity'] === null);
@@ -748,6 +830,10 @@ class IntakeEngine
                 break;
             case 'location':
                 $this->send->locationRequest($intake, $this->withPrefix($r->askLocation()));
+                break;
+            case 'address_detail':
+                $intake->update(['retries' => ['detail_asked' => 1] + ($intake->retries ?? [])]); // asked once
+                $this->say($intake, $r->askAddressDetail());
                 break;
             case 'name':
                 $this->say($intake, $r->askName());
@@ -814,7 +900,7 @@ class IntakeEngine
         $intake->update(['total' => $total, 'status' => 'awaiting_confirmation', 'pending_question' => 'confirm']);
         $r = $this->replies($intake);
         $this->buttons($intake, $r->summary(
-            $lines, $total, (string) $intake->address, IntakeSchedule::label($intake->delivery_date, $tz),
+            $lines, $total, (string) $intake->address, $intake->address_detail, IntakeSchedule::label($intake->delivery_date, $tz),
             IntakeReplies::PAYMENT_LABELS[$intake->payment_method ?? 'cod'], $intake->notes,
             $intake->customer_id ? null : $intake->customer_name,
         ), ['confirm:yes' => 'Ya, pesan', 'confirm:no' => 'Ubah']);
@@ -876,14 +962,22 @@ class IntakeEngine
                 'customer_id' => $customer->id, 'customer_name' => $intake->customer_name ?: $customer->customer_name,
                 'customer_phone' => $customer->phone ?: self::localPhone($intake->wa_id),
                 'items' => $items, 'product_name' => collect($items)->map(fn ($it) => $it['name'] . ' x' . self::qty($it['quantity']))->implode(', '),
-                'order_value' => $intake->total, 'delivery_address' => $intake->address ?: '-',
+                'order_value' => $intake->total, 'delivery_address' => $intake->address ?: ($intake->address_detail ?: '-'),
+                'address_detail' => $intake->address_detail,
                 'delivery_latitude' => $intake->latitude, 'delivery_longitude' => $intake->longitude,
                 'delivery_notes' => trim('Pesanan via WhatsApp. ' . ($intake->notes ?? '')),
+                'cashier_name' => config('intake.cashier_name', 'Chat WhatsApp'),
                 'requested_delivery_date' => $intake->delivery_date?->format('Y-m-d') ?? today()->toDateString(),
                 'requested_delivery_start' => now()->format('H:i'),
                 'payment_method' => ['cod' => 'cash', 'transfer' => 'transfer', 'gateway' => 'qris'][$intake->payment_method ?? 'cod'],
                 'status' => 'pending', 'order_created_at' => now(), 'created_by' => $actor?->id ?? $intake->started_by_user_id,
             ]);
+
+            OrderLines::write($order, collect($intake->items)->map(fn ($it) => [
+                'name' => $it['catalogue_id'] ? ($this->catalogue($intake)->find($it['catalogue_id'])['product'] ?? $it['name']) : self::bareName($it['name']),
+                'unit' => $it['unit'], 'quantity' => (float) $it['quantity'], 'unit_price' => (float) $it['unit_price'],
+                'product_id' => $it['product_id'] ?? null, 'product_unit_id' => $it['catalogue_id'] ?? null,
+            ])->all(), 'chat');
 
             // Same delivery credit usage as an order made in Hontal
             $subscription = MerchantSubscription::where('merchant_id', $merchantId)->whereIn('status', ['active', 'trial'])->latest()->first();
@@ -908,14 +1002,14 @@ class IntakeEngine
             $customer = Customer::create([
                 'ulid' => (string) Str::ulid(), 'merchant_id' => $intake->merchant_id,
                 'customer_name' => $intake->customer_name ?: ($conversation?->profile_name ?: 'Pelanggan WhatsApp'),
-                'phone' => self::localPhone($intake->wa_id), 'default_address' => $intake->address,
+                'phone' => self::localPhone($intake->wa_id), 'default_address' => $this->fullAddress($intake),
                 'default_latitude' => $intake->latitude, 'default_longitude' => $intake->longitude,
                 'location_source' => $source ?? 'unknown', 'location_last_verified_at' => $intake->location_confirmed_at, 'is_active' => true,
             ]);
             $conversation?->update(['customer_id' => $customer->id]);
         } elseif (!$customer->default_latitude && $intake->location_confirmed_at && $source) {
             $customer->update([
-                'default_address' => $customer->default_address ?: $intake->address, 'default_latitude' => $intake->latitude,
+                'default_address' => $customer->default_address ?: $this->fullAddress($intake), 'default_latitude' => $intake->latitude,
                 'default_longitude' => $intake->longitude, 'location_source' => $source, 'location_last_verified_at' => now(),
             ]);
         }
@@ -935,14 +1029,17 @@ class IntakeEngine
         return "ORD-{$today}-" . str_pad((string) Cache::increment($cacheKey), 4, '0', STR_PAD_LEFT);
     }
 
-    private function handover(WaIntake $intake, string $reason, bool $tell = true): void
+    private function handover(WaIntake $intake, string $reason, bool|string $tell = true, ?string $quote = null): void
     {
-        $intake->update(['status' => 'handed_over', 'handover_reason' => $reason, 'pending_question' => null, 'waiting_since' => null]);
-        if ($tell && $reason !== 'window_closed') {
-            $this->say($intake, $this->replies($intake)->handover());
+        $intake->update(['status' => 'handed_over', 'handover_reason' => $reason, 'pending_question' => null, 'waiting_since' => null,
+                         'reply_due_at' => null, 'reply_nudge' => false]);
+        if ($tell !== false && $reason !== 'window_closed') {
+            $this->say($intake, is_string($tell) ? $tell : $this->replies($intake)->handover());
         }
         if (!in_array($reason, ['admin_replied', 'admin_stop'], true)) {
-            $this->alert($intake, 'intake_handover', 'Chat pesanan perlu dibantu admin', self::reasonText($reason) . '. Bot berhenti di chat ini.');
+            $this->alert($intake, $reason === 'order_change' ? 'intake_change' : 'intake_handover',
+                $reason === 'order_change' ? 'Permintaan perubahan pesanan' : 'Chat pesanan perlu dibantu admin',
+                self::reasonText($reason) . ($quote ? ": {$quote}" : '') . '. Bot berhenti di chat ini; mohon dibalas langsung.');
         }
     }
 
@@ -960,6 +1057,72 @@ class IntakeEngine
             return 'bot sudah 3x bertanya (' . substr($reason, 10) . ') tanpa jawaban yang jelas';
         }
         return self::HANDOVER_REASONS[$reason] ?? ($reason ?? '-');
+    }
+
+    // ───────────────────────────── Changes to an order already made ─────────────────────────────
+
+    /**
+     * A customer writes after their chat order was created and it is not delivered yet (e.g.
+     * "kalau belum diantar besok aja, telurnya tambah 1kg"). The order is never changed by the
+     * bot: the admins are alerted at once with the request and the order, and the customer is
+     * told the admin will answer (after the natural delay, unless the admin replied meanwhile).
+     * Returns true when the message was taken this way.
+     */
+    public function orderChange(WaConversation $conversation, WaMessage $message): bool
+    {
+        $settings = TenantWaSetting::forMerchant((int) $conversation->merchant_id);
+        if (!$settings->intakes() || !Pleasantries::needsReply((string) $message->type, $message->body)
+            || WaIntake::openFor($conversation->id)) {
+            return false;
+        }
+        $recent = WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)
+            ->where('status', 'completed')->whereNotNull('order_id')->where('completed_at', '>=', now()->subDays(3))->latest('id')->first();
+        $order = $recent ? DeliveryOrder::withoutGlobalScope(MerchantScope::class)->find($recent->order_id) : null;
+        if (!$order || !in_array($order->status, ['pending', 'assigned', 'in_progress'], true)) {
+            return false;
+        }
+
+        // Several messages in a row: one alert and one answer
+        $pending = WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)
+            ->where('status', 'handed_over')->where('handover_reason', 'order_change')->where('order_id', $order->id)
+            ->where('created_at', '>=', now()->subMinutes(30))->latest('id')->first();
+        if ($pending) {
+            $message->update(['wa_intake_id' => $pending->id, 'order_id' => $order->id]);
+            if ($pending->reply_due_at) {
+                $this->scheduler->customerWrote($pending, $message);
+            }
+            return true;
+        }
+
+        $intake = WaIntake::create([
+            'ulid' => (string) Str::ulid(), 'merchant_id' => $conversation->merchant_id, 'wa_account_id' => $conversation->wa_account_id,
+            'wa_conversation_id' => $conversation->id, 'customer_id' => $recent->customer_id, 'order_id' => $order->id, 'wa_id' => $conversation->wa_id,
+            'status' => 'handed_over', 'started_by' => 'order_change', 'handover_reason' => 'order_change',
+            'customer_name' => $recent->customer_name, 'salutation' => $recent->salutation ?: 'kak', 'items' => [], 'retries' => [],
+            'last_processed_message_id' => $message->id, 'last_customer_message_at' => $message->created_at,
+        ]);
+        $message->update(['wa_intake_id' => $intake->id, 'order_id' => $order->id]);
+        $phone = PhoneNumber::display($intake->wa_id);
+        $this->alerts->send((int) $intake->merchant_id, 'intake_change', 'Permintaan perubahan pesanan',
+            ($intake->customer_name ? "{$intake->customer_name} ({$phone})" : $phone) . " menulis soal pesanan {$order->order_number} ({$order->status}): \""
+            . Str::limit((string) $message->body, 300) . '". Bot tidak mengubah pesanan; mohon dibalas langsung.',
+            config('whatsapp.dashboard_url') . '/orders?search=' . rawurlencode((string) $order->order_number),
+            ['order_id' => $order->id, 'source_message_id' => $message->id]);
+        $this->scheduler->customerWrote($intake, $message);
+        return true;
+    }
+
+    /** The delayed answer to a change request: the admin will reply (skipped when the admin already did) */
+    private function orderChangeReply(WaIntake $intake): void
+    {
+        $this->fresh();
+        $first = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $intake->id)->where('direction', 'inbound')->min('id');
+        $adminReplied = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $intake->wa_conversation_id)
+            ->where('event', 'app_reply')->where('id', '>', (int) $first)->exists();
+        $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
+        if (!$adminReplied && $conversation?->windowOpen() && TenantWaSetting::forMerchant((int) $intake->merchant_id)->intakes()) {
+            $this->say($intake, $this->replies($intake)->cannotAnswer());
+        }
     }
 
     // ───────────────────────────── Admin actions ─────────────────────────────
@@ -988,7 +1151,7 @@ class IntakeEngine
             if ($intake?->isOpen()) {
                 return null; // already running
             }
-            if ($command === 'bot' && $intake?->status === 'handed_over') {
+            if ($command === 'bot' && $intake?->status === 'handed_over' && $intake->handover_reason !== 'order_change') {
                 $this->reopen($intake);
                 return $intake->id;
             }
@@ -1008,7 +1171,7 @@ class IntakeEngine
     /** "Resume bot" from Hontal, for a handed-over intake */
     public function resume(WaIntake $intake): void
     {
-        if ($intake->status !== 'handed_over') {
+        if ($intake->status !== 'handed_over' || $intake->handover_reason === 'order_change') {
             throw new IntakeException('Only a paused chat order can be resumed.');
         }
         $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
@@ -1036,22 +1199,51 @@ class IntakeEngine
         $this->cancel($intake, false);
     }
 
-    /** The admin priced the items that had no catalogue price */
+    /**
+     * The admin priced the items that had no catalogue price, optionally naming them properly
+     * and saving them as products so the bot knows them next time.
+     *
+     * @param array<int, float|array{price: float, name?: ?string, unit?: ?string, save_as_product?: bool}> $prices by item index
+     */
     public function setPrices(WaIntake $intake, array $prices): void
     {
         if (!in_array($intake->status, ['awaiting_admin', 'collecting', 'awaiting_confirmation', 'handed_over'], true)) {
             throw new IntakeException('Prices can no longer be changed for this chat order.');
         }
         $items = $intake->items ?? [];
-        foreach ($prices as $index => $price) {
+        foreach ($prices as $index => $entry) {
+            $entry = is_array($entry) ? $entry : ['price' => $entry];
+            $price = $entry['price'] ?? null;
             if (!isset($items[$index]) || !is_numeric($price) || $price <= 0) {
                 throw new IntakeException('Every price must be above zero.');
             }
-            $items[$index]['unit_price'] = (float) $price;
-            $items[$index]['price_source'] = 'admin';
+            $name = trim((string) ($entry['name'] ?? '')) ?: self::bareName($items[$index]['name']);
+            $unit = trim((string) ($entry['unit'] ?? '')) ?: ($items[$index]['unit'] ?? null);
+            $items[$index] = array_merge($items[$index], [
+                'name' => self::label($name, $unit), 'unit' => $unit, 'unit_price' => (float) $price, 'price_source' => 'admin',
+            ]);
+            if (!empty($entry['save_as_product'])) {
+                [$productId, $unitId] = $this->saveProduct((int) $intake->merchant_id, $name, $unit ?: 'pcs', (float) $price);
+                $items[$index] = array_merge($items[$index], ['catalogue_id' => $unitId, 'product_id' => $productId, 'unit' => $unit ?: 'pcs',
+                                                              'name' => self::label($name, $unit ?: 'pcs')]);
+            }
         }
         $intake->update(['items' => $items]);
+        unset($this->catalogues[$intake->merchant_id]);
         $this->continueAfterAdmin($intake, 'price');
+    }
+
+    /** A product and selling unit for the merchant's catalogue (the existing one when the name and unit match) */
+    private function saveProduct(int $merchantId, string $name, string $unit, float $price): array
+    {
+        return DB::transaction(function () use ($merchantId, $name, $unit, $price) {
+            $product = Product::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->whereRaw('LOWER(name) = ?', [mb_strtolower($name)])->first()
+                ?? Product::create(['merchant_id' => $merchantId, 'name' => Str::limit($name, 255, ''), 'base_unit' => Str::limit($unit, 30, ''), 'is_active' => true]);
+            $u = ProductUnit::withoutGlobalScope(MerchantScope::class)->where('product_id', $product->id)->whereRaw('LOWER(unit_label) = ?', [mb_strtolower($unit)])->first()
+                ?? ProductUnit::create(['merchant_id' => $merchantId, 'product_id' => $product->id, 'unit_label' => Str::limit($unit, 30, ''),
+                                        'conversion_to_base' => 1, 'selling_price' => $price, 'is_default' => true, 'is_active' => true]);
+            return [$product->id, $u->id];
+        });
     }
 
     /** The admin accepts a location outside the delivery radius */
@@ -1068,7 +1260,7 @@ class IntakeEngine
     {
         if ($intake->status === 'awaiting_admin' && $intake->admin_reason === $reason) {
             $intake->update(['status' => 'collecting', 'admin_reason' => null]);
-            $this->process($intake->id, true); // the bot goes on: next question or the summary
+            $this->scheduler->nudge($intake); // the bot goes on: next question or the summary
         }
     }
 
@@ -1106,11 +1298,19 @@ class IntakeEngine
         }
         $now = now();
         $intake->update(['waiting_since' => $now]);
-        IntakeSilenceCheck::dispatch($intake->id, 'remind', $now->getTimestamp())->delay($now->copy()->addMinutes((int) config('intake.remind_after_minutes', 60)));
-        IntakeSilenceCheck::dispatch($intake->id, 'expire', $now->getTimestamp())->delay($now->copy()->addMinutes((int) config('intake.expire_after_minutes', 360)));
+        [$remind, $expire] = self::silenceMinutes(TenantWaSetting::forMerchant((int) $intake->merchant_id));
+        IntakeSilenceCheck::dispatch($intake->id, 'remind', $now->getTimestamp())->delay($now->copy()->addMinutes($remind));
+        IntakeSilenceCheck::dispatch($intake->id, 'expire', $now->getTimestamp())->delay($now->copy()->addMinutes($expire));
     }
 
-    /** No answer for an hour: one reminder; for six hours: the intake expires and the admins are told */
+    /** [reminder, expiry] in minutes: the merchant's own (defaults 60 and 360) */
+    public static function silenceMinutes(TenantWaSetting $settings): array
+    {
+        $remind = max(1, (int) ($settings->intake_remind_minutes ?: config('intake.remind_after_minutes', 60)));
+        return [$remind, max($remind + 1, (int) ($settings->intake_expire_minutes ?: config('intake.expire_after_minutes', 360)))];
+    }
+
+    /** No answer for a while: one reminder; for longer: the intake expires and the admins are told */
     public function silence(int $intakeId, string $what, int $since): void
     {
         $this->fresh();
@@ -1128,9 +1328,10 @@ class IntakeEngine
             return;
         }
         $intake->update(['status' => 'expired', 'closed_at' => now(), 'pending_question' => null, 'waiting_since' => null]);
-        $hours = round((int) config('intake.expire_after_minutes', 360) / 60);
+        $minutes = self::silenceMinutes(TenantWaSetting::forMerchant((int) $intake->merchant_id))[1];
+        $span = $minutes % 60 === 0 ? ($minutes / 60) . ' jam' : "{$minutes} menit";
         $this->alert($intake, 'intake_expired', 'Chat pesanan tidak dilanjutkan',
-            "pelanggan tidak membalas {$hours} jam, pesanan belum dibuat. Isi terakhir: " . $this->draftText($intake) . '.');
+            "pelanggan tidak membalas {$span}, pesanan belum dibuat. Isi terakhir: " . $this->draftText($intake) . '.');
     }
 
     // ───────────────────────────── AI ─────────────────────────────
@@ -1275,7 +1476,47 @@ class IntakeEngine
 
     private function replies(WaIntake $intake): IntakeReplies
     {
-        return new IntakeReplies($intake, $this->shop((int) $intake->merchant_id));
+        return new IntakeReplies($intake, $this->shop((int) $intake->merchant_id), TenantWaSetting::forMerchant((int) $intake->merchant_id));
+    }
+
+    /** The extraction's fields as named arguments, to copy it with a change */
+    private function extractionArgs(Extraction $x): array
+    {
+        return [
+            'intent' => $x->intent, 'items' => $x->items, 'replaceItems' => $x->replaceItems, 'customerName' => $x->customerName,
+            'addressText' => $x->addressText, 'deliveryDate' => $x->deliveryDate, 'paymentMethod' => $x->paymentMethod, 'notes' => $x->notes,
+            'salutation' => $x->salutation, 'asksIfBot' => $x->asksIfBot, 'wantsHuman' => $x->wantsHuman, 'usage' => $x->usage,
+        ];
+    }
+
+    /** The map address with the customer's details, as a customer's saved address */
+    private function fullAddress(WaIntake $intake): ?string
+    {
+        if (!$intake->address_detail || $intake->address_detail === $intake->address) {
+            return $intake->address ?: $intake->address_detail;
+        }
+        return $intake->address ? "{$intake->address} ({$intake->address_detail})" : $intake->address_detail;
+    }
+
+    /**
+     * "Telur Omega (tray)": a product not in the catalogue named like the catalogue does, from the
+     * customer's words without quantities ("telur omega 2 tray" → "Telur Omega (tray)").
+     */
+    public static function label(string $text, ?string $unit): string
+    {
+        $name = preg_replace('/\b\d+(?:[.,]\d+)?\b/u', ' ', mb_strtolower($text));
+        if ($unit) {
+            $name = preg_replace('/\b' . preg_quote(mb_strtolower($unit), '/') . '\b/u', ' ', $name);
+        }
+        $name = trim(preg_replace('/\s+/u', ' ', preg_replace('/[^\p{L}\p{N}\s\/.,-]+/u', ' ', $name)), ' ,.-');
+        $name = $name !== '' ? mb_convert_case($name, MB_CASE_TITLE) : Str::limit(trim($text), 80, '');
+        return Str::limit($name, 90, '') . ($unit ? ' (' . mb_strtolower(trim($unit)) . ')' : '');
+    }
+
+    /** "Telur Omega (tray)" → "Telur Omega" */
+    public static function bareName(string $label): string
+    {
+        return trim(preg_replace('/\s*\([^)]*\)\s*$/u', '', $label)) ?: $label;
     }
 
     private function shop(int $merchantId): string

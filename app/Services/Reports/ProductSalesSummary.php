@@ -11,7 +11,9 @@ use Illuminate\Support\Facades\DB;
  * number of orders and the value, over the same orders as the cashier table (orders with a
  * cashier name, by the date the order was created) minus cancelled and failed orders.
  *
- * Orders keep their products as name + quantity, without a price per product. The value is exact
+ * Orders made since order_line_items exist carry their lines with the price at order time (POS,
+ * chat; New Order without prices): fully priced lines are used as they are. Older orders keep
+ * their products as name + quantity, without a price per product. The value is exact
  * for a one-product order (its whole value) and for a POS sale (its line totals). An order with
  * several products is split in proportion to each product's own price — its average price in the
  * one-product orders and POS sales of the same dates, else its catalogue price — and that share
@@ -42,7 +44,7 @@ class ProductSalesSummary
         (clone $base)->whereNotIn('status', self::EXCLUDED_STATUSES)
             ->select(['id', 'items', 'product_name', 'order_value'])
             ->chunkById(1000, function ($orders) use ($merchantId, $catalogue, &$priced, &$mixed, &$unsplit, &$totals) {
-                $posLines = $this->posLines($merchantId, $orders->pluck('id')->all());
+                $posLines = $this->storedLines($merchantId, $orders->pluck('id')->all()) + $this->posLines($merchantId, $orders->pluck('id')->all());
 
                 foreach ($orders as $order) {
                     $value = (float) $order->order_value;
@@ -182,6 +184,33 @@ class ProductSalesSummary
             isset($merged[$key]) ? $merged[$key]['quantity'] += $line['quantity'] : $merged[$key] = $line;
         }
         return array_values($merged);
+    }
+
+    /**
+     * Stored line items of the orders whose every line has a price (POS, chat), by order id.
+     *
+     * @return array<int, list<array{name: string, unit: ?string, quantity: float, value: float}>>
+     */
+    private function storedLines(int $merchantId, array $orderIds): array
+    {
+        if (!$orderIds) {
+            return [];
+        }
+        $lines = [];
+        DB::table('order_line_items')->where('merchant_id', $merchantId)->whereIn('delivery_order_id', $orderIds)
+            ->orderBy('delivery_order_id')->orderBy('position')
+            ->get(['delivery_order_id', 'name', 'unit', 'quantity', 'line_total'])
+            ->groupBy('delivery_order_id')
+            ->each(function ($rows, $orderId) use (&$lines) {
+                if ($rows->contains(fn ($r) => $r->line_total === null || $r->quantity === null)) {
+                    return; // no price per product: the order is read as before
+                }
+                $lines[(int) $orderId] = $rows->map(fn ($r) => [
+                    'name' => trim($r->name), 'unit' => $r->unit !== null ? trim($r->unit) : null,
+                    'quantity' => (float) $r->quantity, 'value' => (float) $r->line_total,
+                ])->all();
+            });
+        return $lines;
     }
 
     /**

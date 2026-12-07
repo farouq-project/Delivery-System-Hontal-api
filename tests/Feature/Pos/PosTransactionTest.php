@@ -322,6 +322,10 @@ class PosTransactionTest extends TestCase
         $this->assertSame('transfer', $order->payment_method);
         $this->assertSame('Rina', $order->cashier_name);
         $this->assertEquals(2940, $this->stockOf($product['id']));
+        // the product line with the price at sale time
+        $line = \App\Models\OrderLineItem::withoutGlobalScopes()->where('delivery_order_id', $order->id)->sole();
+        $this->assertSame(['Telur Omega', 'tray', 2.0, 58000.0, 116000.0, 'pos', $product['id']],
+            [$line->name, $line->unit, $line->quantity, $line->unit_price, $line->line_total, $line->source, $line->product_id]);
     }
 
     public function test_delivery_requires_customer_and_address(): void

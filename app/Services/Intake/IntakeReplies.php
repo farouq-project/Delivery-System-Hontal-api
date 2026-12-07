@@ -2,17 +2,25 @@
 
 namespace App\Services\Intake;
 
+use App\Models\TenantWaSetting;
 use App\Models\WaIntake;
 
 /**
  * Everything the bot says, in casual Indonesian. Fixed texts: the AI never writes to the
- * customer. "kak" by default, or "Bu"/"Pak" once the customer asks for it.
+ * customer. "kak" by default, or "Bu"/"Pak" once the customer asks for it. The greeting, the
+ * answer to "is this a bot?" and the hand-over text can be edited per merchant.
  */
 class IntakeReplies
 {
     public const PAYMENT_LABELS = ['cod' => 'Bayar di tempat (COD)', 'transfer' => 'Transfer bank', 'gateway' => 'QRIS / e-wallet'];
 
-    public function __construct(private readonly WaIntake $intake, private readonly string $shop) {}
+    public const DEFAULT_GREETING = 'Halo kak 😊 Mau pesan apa kak?';
+
+    public const DEFAULT_BOT_REPLY = 'Iya kak, kami sistem otomatis yang bantu toko {shop} mencatat pesanan 😊 Tapi admin toko standby kalau kakak mau pesan langsung ke admin.';
+
+    public const DEFAULT_CANNOT_ANSWER = 'Untuk itu kami belum bisa jawab kak, sudah kami sampaikan ke admin ya. Admin sebentar lagi akan membalas kakak langsung 😊';
+
+    public function __construct(private readonly WaIntake $intake, private readonly string $shop, private readonly ?TenantWaSetting $settings = null) {}
 
     /** kak, Bu or Pak inside a sentence */
     public function s(): string
@@ -20,15 +28,21 @@ class IntakeReplies
         return match ($this->intake->salutation) { 'bu' => 'Bu', 'pak' => 'Pak', default => 'kak' };
     }
 
-    /** First message of every intake: says it is the shop's automated assistant */
+    /** The first message when the bot asks what to order (editable per merchant) */
+    public function greeting(): string
+    {
+        return $this->own($this->settings?->intake_greeting, self::DEFAULT_GREETING);
+    }
+
+    /** In front of the first message when the bot already knows what is ordered */
     public function hello(): string
     {
-        return "Halo {$this->s()} 😊 Saya asisten otomatis {$this->shop}, saya bantu catat pesanannya ya.";
+        return "Halo {$this->s()} 😊";
     }
 
     public function askItems(): string
     {
-        return "Mau pesan apa saja dan berapa jumlahnya {$this->s()}? Contoh: \"galon 2, gas 3 kg 1\"";
+        return "Mau pesan apa {$this->s()}? Tulis nama barang dan jumlahnya ya 😊";
     }
 
     public function askQuantity(string $item): string
@@ -59,6 +73,11 @@ class IntakeReplies
     public function confirmPin(): string
     {
         return "Titik di peta di atas sudah sesuai {$this->s()}?";
+    }
+
+    public function askAddressDetail(): string
+    {
+        return "Boleh ditambah detail alamatnya {$this->s()}? (blok/no. rumah, patokan, mis. rumah pojok warna hijau)";
     }
 
     public function outOfArea(float $km): string
@@ -93,10 +112,10 @@ class IntakeReplies
         return "Maaf {$this->s()}, untuk sekarang pembayarannya bisa {$list} 🙏";
     }
 
-    public function summary(array $lines, float $total, string $address, string $day, string $payment, ?string $notes, ?string $name): string
+    public function summary(array $lines, float $total, string $address, ?string $detail, string $day, string $payment, ?string $notes, ?string $name): string
     {
         $text = "Ringkasan pesanan {$this->s()} 📝\n" . implode("\n", $lines) . "\n*Total: " . self::rupiah($total) . "*\n\n"
-            . "📍 {$address}\n📅 Diantar: {$day}\n💳 {$payment}"
+            . "📍 {$address}" . ($detail ? "\n🏠 {$detail}" : '') . "\n📅 Diantar: {$day}\n💳 {$payment}"
             . ($name ? "\n👤 Atas nama: {$name}" : '')
             . ($notes ? "\n📝 Catatan: {$notes}" : '');
         return mb_substr($text, 0, 960) . "\n\nSudah benar {$this->s()}?";
@@ -133,24 +152,21 @@ class IntakeReplies
         return 'Silakan bayar *' . self::rupiah($total) . "* lewat link berikut (QRIS / e-wallet):\n{$url}\n\nPesanan langsung kami proses setelah pembayaran masuk ya {$this->s()} 🙏";
     }
 
+    /** "Is this a bot?": honest, never a person (editable per merchant) */
     public function botDisclosure(): string
     {
-        return "Saya asisten otomatis dari {$this->shop} {$this->s()} 😊 Kalau mau dibantu admin langsung, tinggal bilang ya.";
+        return $this->own($this->settings?->intake_bot_reply, self::DEFAULT_BOT_REPLY);
     }
 
-    public function forwardQuestion(): string
+    /** Something the bot cannot answer: the admin takes over (editable per merchant) */
+    public function cannotAnswer(): string
     {
-        return "Untuk pertanyaan itu nanti admin yang jawab ya {$this->s()} 🙏";
-    }
-
-    public function trackingForwarded(): string
-    {
-        return "Untuk pesanan sebelumnya, admin yang cek ya {$this->s()} 🙏";
+        return $this->own($this->settings?->intake_cannot_answer, self::DEFAULT_CANNOT_ANSWER);
     }
 
     public function voiceNote(): string
     {
-        return "Maaf {$this->s()}, saya belum bisa membaca pesan suara 🙏 Boleh diketik ya.";
+        return "Maaf {$this->s()}, kami belum bisa membaca pesan suara 🙏 Boleh diketik ya.";
     }
 
     public function handover(): string
@@ -165,7 +181,7 @@ class IntakeReplies
 
     public function reminder(): string
     {
-        return "{$this->cap()}, pesanannya mau dilanjut? 😊";
+        return ucfirst($this->s()) . ', pesanannya mau dilanjut? 😊';
     }
 
     public static function rupiah(float $value): string
@@ -173,8 +189,20 @@ class IntakeReplies
         return 'Rp ' . number_format($value, 0, ',', '.');
     }
 
-    private function cap(): string
+    /** A merchant's own text (or the default), with {shop} filled in and kak turned into Bu/Pak when asked */
+    private function own(?string $text, string $default): string
     {
-        return ucfirst($this->s());
+        $text = trim((string) $text) !== '' ? trim((string) $text) : $default;
+        return self::salute(str_replace('{shop}', $this->shop, $text), (string) $this->intake->salutation);
+    }
+
+    /** "kak" / "kakak" → "Bu" / "Ibu" or "Pak" / "Bapak" (whole words; always capitalised, as a polite form) */
+    public static function salute(string $text, string $salutation): string
+    {
+        if (!in_array($salutation, ['bu', 'pak'], true)) {
+            return $text;
+        }
+        [$long, $short] = $salutation === 'bu' ? ['Ibu', 'Bu'] : ['Bapak', 'Pak'];
+        return preg_replace_callback('/\b(kakak|kak)\b/iu', fn ($m) => mb_strtolower($m[1]) === 'kakak' ? $long : $short, $text);
     }
 }

@@ -20,6 +20,7 @@ use App\Models\MerchantSubscription;
 use App\Models\Scopes\MerchantScope;
 use App\Services\Geocoding\GoogleGeocodingService;
 use App\Services\OrderService;
+use App\Services\Orders\OrderLines;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -163,6 +164,7 @@ class OrderController extends Controller
         ]);
 
         $this->recordProductCatalog($merchantId, $data);
+        OrderLines::fromItems($order);
 
         // Track delivery credit usage (skip unlimited/enterprise where delivery_limit is null)
         $subscription = MerchantSubscription::where('merchant_id', $merchantId)
@@ -305,6 +307,9 @@ class OrderController extends Controller
 
         $data['updated_by'] = $request->user()->id;
         $order->update($data);
+        if (!empty($data['items'])) {
+            OrderLines::fromItems($order->fresh());
+        }
 
         return response()->json(['data' => $order->fresh()->load(['driver:id,driver_name', 'customer:id,customer_name'])]);
     }

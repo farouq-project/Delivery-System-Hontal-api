@@ -35,7 +35,7 @@ class DeliveryOrder extends Model
         'ulid', 'tracking_token', 'order_number', 'merchant_id', 'driver_id', 'customer_id',
         'customer_name', 'customer_phone',
         'product_name', 'product_notes', 'items', 'order_value',
-        'delivery_address', 'delivery_latitude', 'delivery_longitude', 'delivery_notes',
+        'delivery_address', 'delivery_latitude', 'delivery_longitude', 'delivery_notes', 'address_detail',
         'requested_delivery_date', 'requested_delivery_start', 'requested_delivery_end',
         'status', 'failure_reason', 'cancellation_reason',
         'order_created_at', 'assigned_at', 'picked_up_at', 'delivered_at', 'failed_at',

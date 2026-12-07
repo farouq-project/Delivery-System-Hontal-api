@@ -55,6 +55,20 @@ class WhatsAppClient
     }
 
     /**
+     * Marks the customer's message as read and shows "typing…" in their chat until the next
+     * message is sent (at most about 25 seconds).
+     *
+     * @throws WhatsAppApiException
+     */
+    public function typing(WaAccount $account, string $wamid): bool
+    {
+        $json = $this->call(fn (PendingRequest $http) => $http->post($this->url($account->phone_number_id . '/messages'), [
+            'messaging_product' => 'whatsapp', 'status' => 'read', 'message_id' => $wamid, 'typing_indicator' => ['type' => 'text'],
+        ]), $account);
+        return (bool) ($json['success'] ?? false);
+    }
+
+    /**
      * Downloads a media file the customer sent (its URL is valid for a few minutes).
      *
      * @return array{body: string, mime: string}

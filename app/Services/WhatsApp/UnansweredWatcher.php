@@ -11,6 +11,7 @@ use App\Models\WaConversation;
 use App\Models\WaMessage;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Cache;
 
 /**
  * "Unanswered message" alerts. A customer message that needs a reply (not just thanks or an
@@ -18,7 +19,8 @@ use Illuminate\Support\Carbon;
  * within the merchant's minutes — a reply from the WhatsApp Business app, a Hontal auto-reply
  * or reply, or "mark handled" — the admins get one alert for the stretch. Order notification
  * templates are not answers. Inside quiet hours the alert waits until they end, and goes out only
- * if the chat is still unanswered then.
+ * if the chat is still unanswered then. A change of the minutes applies to customers already
+ * waiting (see rescheduleWaiting).
  */
 class UnansweredWatcher
 {
@@ -44,6 +46,31 @@ class UnansweredWatcher
     /** The delayed check: alert once if the stretch that started at $since is still unanswered. */
     public function check(int $conversationId, int $since): void
     {
+        // Two checks for one stretch (e.g. after the minutes changed) never alert twice
+        Cache::lock("wa-unanswered:{$conversationId}", 60)->get(fn () => $this->checkNow($conversationId, $since));
+    }
+
+    /**
+     * The merchant changed the minutes: every customer still waiting is checked against the new
+     * value (at once when it has passed already).
+     */
+    public function rescheduleWaiting(int $merchantId): int
+    {
+        $settings = TenantWaSetting::forMerchant($merchantId);
+        if (!$settings->unanswered_alert_enabled) {
+            return 0;
+        }
+        $waiting = WaConversation::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)
+            ->whereNotNull('unanswered_since')->whereNull('unanswered_alerted_at')->get(['id', 'unanswered_since']);
+        foreach ($waiting as $conversation) {
+            CheckUnansweredConversation::dispatch($conversation->id, $conversation->unanswered_since->getTimestamp())
+                ->delay($conversation->unanswered_since->copy()->addMinutes($this->minutes($settings))->max(now()));
+        }
+        return $waiting->count();
+    }
+
+    private function checkNow(int $conversationId, int $since): void
+    {
         $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($conversationId);
         if (!$conversation || !$conversation->unanswered_since || $conversation->unanswered_alerted_at
             || $conversation->unanswered_since->getTimestamp() !== $since) {
@@ -55,8 +82,11 @@ class UnansweredWatcher
         if (!$settings->unanswered_alert_enabled || !$account || $account->status !== 'active') {
             return;
         }
-        if (now()->lt($conversation->unanswered_since->copy()->addMinutes($this->minutes($settings)))) {
-            return; // not due yet (the delayed job arrives on time on the database queue)
+        $dueAt = $conversation->unanswered_since->copy()->addMinutes($this->minutes($settings));
+        if (now()->lt($dueAt)) {
+            // Not due yet: the minutes were raised after the message came in
+            CheckUnansweredConversation::dispatch($conversation->id, $since)->delay($dueAt);
+            return;
         }
 
         // The customer's messages of this stretch are listed as waiting in Settings from now on

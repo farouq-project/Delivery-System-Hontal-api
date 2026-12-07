@@ -31,7 +31,7 @@ return [
     // Per-merchant monthly AI spending cap when the merchant has none set (USD)
     'default_budget_usd' => 2.00,
 
-    // Silence: a reminder after this long without an answer, then the intake expires
+    // Silence: a reminder after this long without an answer, then the intake expires (defaults; per merchant in tenant_wa_settings)
     'remind_after_minutes' => 60,
     'expire_after_minutes' => 360,
 
@@ -52,6 +52,9 @@ return [
     // Words that may start an intake from the customer's own message (only with the
     // keyword switch on; the model then decides whether it really is an order)
     'default_keywords' => ['pesan', 'order', 'beli', 'mau ambil', 'minta kirim', 'antar', 'stok', 'ready'],
+
+    // Chat orders are filed under this cashier, so they show in the Cashier Report
+    'cashier_name' => 'Chat WhatsApp',
 
     // Payment proof photos (private disk)
     'proof_disk' => 'local',

@@ -85,7 +85,27 @@ class WhatsAppSettingsController extends Controller
             'payment_gateway_server_key' => 'sometimes|nullable|string|max:200',
             'payment_gateway_client_key' => 'sometimes|nullable|string|max:200',
             'payment_gateway_sandbox'  => 'sometimes|boolean',
+            'intake_greeting'          => 'sometimes|nullable|string|max:500',
+            'intake_bot_reply'         => 'sometimes|nullable|string|max:500',
+            'intake_cannot_answer'     => 'sometimes|nullable|string|max:500',
+            'intake_reply_delay_min'   => 'sometimes|integer|min:0|max:600',
+            'intake_reply_delay_max'   => 'sometimes|integer|min:0|max:600',
+            'intake_remind_minutes'    => 'sometimes|integer|min:1|max:1380',
+            'intake_expire_minutes'    => 'sometimes|integer|min:2|max:1380',
         ]);
+        $current = TenantWaSetting::forMerchant($merchantId);
+        $pick = fn (string $key) => array_key_exists($key, $data) ? $data[$key] : $current->{$key};
+        if ((int) $pick('intake_reply_delay_max') < (int) $pick('intake_reply_delay_min')) {
+            return response()->json(['message' => 'The longest reply delay must not be shorter than the shortest.', 'errors' => ['intake_reply_delay_max' => ['Must be at least the shortest delay.']]], 422);
+        }
+        if ((int) $pick('intake_expire_minutes') <= (int) $pick('intake_remind_minutes')) {
+            return response()->json(['message' => 'The chat must expire after the reminder.', 'errors' => ['intake_expire_minutes' => ['Must be later than the reminder.']]], 422);
+        }
+        foreach (['intake_greeting', 'intake_bot_reply', 'intake_cannot_answer'] as $key) {
+            if (array_key_exists($key, $data)) {
+                $data[$key] = trim((string) $data[$key]) !== '' ? trim((string) $data[$key]) : null; // empty = the default text
+            }
+        }
         if ($error = $this->intakeErrors($merchantId, $data)) {
             return response()->json(['message' => reset($error)[0], 'errors' => $error], 422);
         }
@@ -134,8 +154,12 @@ class WhatsAppSettingsController extends Controller
         }
 
         $settings = TenantWaSetting::forMerchant($merchantId);
+        $minutesBefore = [(bool) $settings->unanswered_alert_enabled, (int) $settings->unanswered_minutes];
         $settings->fill($data)->save();
         Cache::forget("wa:arriving:{$merchantId}");
+        if ([(bool) $settings->unanswered_alert_enabled, (int) $settings->unanswered_minutes] !== $minutesBefore) {
+            app(\App\Services\WhatsApp\UnansweredWatcher::class)->rescheduleWaiting($merchantId); // customers already waiting get the new minutes
+        }
 
         return response()->json(['data' => $this->overview($merchantId)]);
     }
@@ -513,8 +537,18 @@ class WhatsAppSettingsController extends Controller
             'auto_reply_defaults' => ['keywords' => TenantWaSetting::DEFAULT_KEYWORDS, 'text' => TenantWaSetting::DEFAULT_REPLY],
             'intake' => $settings->only(['intake_enabled', 'intake_keywords_enabled', 'intake_keywords', 'intake_ai_budget_usd',
                                          'intake_cod_enabled', 'intake_transfer_enabled', 'intake_bank_details',
-                                         'payment_gateway_enabled', 'payment_gateway', 'payment_gateway_client_key', 'payment_gateway_sandbox'])
+                                         'payment_gateway_enabled', 'payment_gateway', 'payment_gateway_client_key', 'payment_gateway_sandbox',
+                                         'intake_greeting', 'intake_bot_reply', 'intake_cannot_answer'])
                 + [
+                    'intake_reply_delay_min' => (int) ($settings->intake_reply_delay_min ?? 90),
+                    'intake_reply_delay_max' => (int) ($settings->intake_reply_delay_max ?? 150),
+                    'intake_remind_minutes' => \App\Services\Intake\IntakeEngine::silenceMinutes($settings)[0],
+                    'intake_expire_minutes' => \App\Services\Intake\IntakeEngine::silenceMinutes($settings)[1],
+                    'default_texts' => [
+                        'greeting' => \App\Services\Intake\IntakeReplies::DEFAULT_GREETING,
+                        'bot_reply' => \App\Services\Intake\IntakeReplies::DEFAULT_BOT_REPLY,
+                        'cannot_answer' => \App\Services\Intake\IntakeReplies::DEFAULT_CANNOT_ANSWER,
+                    ],
                     'has_gateway_server_key' => (bool) $settings->payment_gateway_server_key,
                     'default_keywords' => config('intake.default_keywords'),
                     'ai_spent_usd' => round(\App\Models\AiUsageLog::spentThisMonth($merchantId, $this->timezone($merchantId)), 4),
@@ -582,7 +616,7 @@ class WhatsAppSettingsController extends Controller
 
     private function messageRow(WaMessage $m): array
     {
-        return $m->only(['id', 'event', 'direction', 'type', 'template_name', 'wa_id', 'body', 'status', 'error_code', 'error_message',
+        return ['body' => $m->displayText()] + $m->only(['id', 'event', 'direction', 'type', 'template_name', 'wa_id', 'body', 'status', 'error_code', 'error_message',
                          'attempts', 'sent_at', 'delivered_at', 'read_at', 'failed_at', 'created_at']);
     }
 }

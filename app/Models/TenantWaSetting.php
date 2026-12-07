@@ -31,6 +31,8 @@ class TenantWaSetting extends Model
         'intake_enabled', 'intake_keywords_enabled', 'intake_keywords', 'intake_ai_budget_usd',
         'intake_cod_enabled', 'intake_transfer_enabled', 'intake_bank_details',
         'payment_gateway_enabled', 'payment_gateway', 'payment_gateway_server_key', 'payment_gateway_client_key', 'payment_gateway_sandbox',
+        'intake_greeting', 'intake_bot_reply', 'intake_cannot_answer', 'intake_reply_delay_min', 'intake_reply_delay_max',
+        'intake_remind_minutes', 'intake_expire_minutes',
     ];
 
     /** The gateway's server key is a secret: encrypted at rest and never sent to the browser */
@@ -65,6 +67,10 @@ class TenantWaSetting extends Model
         'payment_gateway_enabled'  => 'boolean',
         'payment_gateway_server_key' => 'encrypted',
         'payment_gateway_sandbox'  => 'boolean',
+        'intake_reply_delay_min'   => 'integer',
+        'intake_reply_delay_max'   => 'integer',
+        'intake_remind_minutes'    => 'integer',
+        'intake_expire_minutes'    => 'integer',
     ];
 
     /** The merchant's settings, or unsaved defaults (everything off). Works without a logged-in user. */
@@ -90,6 +96,10 @@ class TenantWaSetting extends Model
                 'intake_transfer_enabled'  => false,
                 'payment_gateway_enabled'  => false,
                 'payment_gateway_sandbox'  => true,
+                'intake_reply_delay_min'   => 90,
+                'intake_reply_delay_max'   => 150,
+                'intake_remind_minutes'    => 60,
+                'intake_expire_minutes'    => 360,
             ]);
     }
 
@@ -134,6 +144,14 @@ class TenantWaSetting extends Model
             $this->intake_transfer_enabled && trim((string) $this->intake_bank_details) !== '' ? 'transfer' : null,
             $this->payment_gateway_enabled && $this->payment_gateway && $this->payment_gateway_server_key ? 'gateway' : null,
         ])) ?: ['cod'];
+    }
+
+    /** Seconds the bot waits before replying, picked at random between the merchant's min and max */
+    public function replyDelay(): int
+    {
+        $min = max(0, (int) ($this->intake_reply_delay_min ?? 90));
+        $max = max($min, (int) ($this->intake_reply_delay_max ?? 150));
+        return random_int($min, $max);
     }
 
     public function merchant()

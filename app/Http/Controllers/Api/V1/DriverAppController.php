@@ -82,6 +82,8 @@ class DriverAppController extends Controller
             ->latest('assigned_at')
             ->first();
 
+        $this->withAddressDetails(collect($assignment->stops)->pluck('order')->merge($pooledRoute ? $pooledRoute->stops->pluck('order') : []));
+
         $pooledRouteData = null;
         if ($pooledRoute) {
             $pooledRouteData = [
@@ -348,6 +350,32 @@ class DriverAppController extends Controller
             ->paginate(20);
 
         return response()->json($orders);
+    }
+
+    /**
+     * Address details (block, house number, landmark the customer gave in a chat order): put in
+     * front of the notes the driver app already shows, and also sent as address_detail. Read
+     * apart so the driver's route never depends on that column.
+     */
+    private function withAddressDetails(\Illuminate\Support\Collection $orders): void
+    {
+        $orders = $orders->filter();
+        if ($orders->isEmpty()) {
+            return;
+        }
+        try {
+            $details = DeliveryOrder::withoutGlobalScope(MerchantScope::class)->whereIn('id', $orders->pluck('id')->unique())
+                ->whereNotNull('address_detail')->pluck('address_detail', 'id');
+        } catch (\Throwable $e) {
+            report($e);
+            return;
+        }
+        foreach ($orders as $order) {
+            if ($detail = $details[$order->id] ?? null) {
+                $order->setAttribute('address_detail', $detail);
+                $order->setAttribute('delivery_notes', trim("Detail alamat: {$detail}" . ($order->delivery_notes ? " · {$order->delivery_notes}" : '')));
+            }
+        }
     }
 
     private function getDriver(Request $request): Driver
