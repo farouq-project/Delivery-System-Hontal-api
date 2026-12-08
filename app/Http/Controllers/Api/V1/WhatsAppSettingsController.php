@@ -414,8 +414,7 @@ class WhatsAppSettingsController extends Controller
     public function resolveAttention(Request $request, WaConversation $conversation): JsonResponse
     {
         abort_unless((int) $conversation->merchant_id === $this->merchantId($request), 404);
-        $conversation->resolveQuestions('admin');
-        $conversation->update(['unread_count' => 0]);
+        $conversation->markHandled();
         return response()->json(null, 204);
     }
 

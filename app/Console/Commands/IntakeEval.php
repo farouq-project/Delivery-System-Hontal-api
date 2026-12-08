@@ -18,7 +18,7 @@ class IntakeEval extends Command
 
     private array $draft = [];
 
-    private const FIELDS = ['intent', 'items', 'customer_name', 'address', 'delivery_date', 'payment_method', 'salutation', 'asks_if_bot', 'wants_human', 'notes'];
+    private const FIELDS = ['intent', 'items', 'customer_name', 'address', 'delivery_date', 'payment_method', 'salutation', 'asks_if_bot', 'wants_human', 'notes', 'shop_must_answer'];
 
     public function handle(OrderExtractor $ai): int
     {
@@ -113,7 +113,7 @@ class IntakeEval extends Command
     private function score(string $field, array $expect, array $got): ?bool
     {
         $want = $expect[$field] ?? match ($field) {
-            'items' => [], 'asks_if_bot', 'wants_human', 'address' => false, 'notes' => 'any', default => null,
+            'items' => [], 'asks_if_bot', 'wants_human', 'address' => false, 'notes', 'shop_must_answer' => 'any', default => null,
         };
         if ($want === 'any') {
             return null;

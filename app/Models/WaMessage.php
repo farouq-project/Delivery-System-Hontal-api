@@ -38,6 +38,23 @@ class WaMessage extends Model
     public const MEDIA_TYPES = ['image', 'document', 'sticker', 'video'];
 
     /**
+     * Events that say nothing to answer: a deleted message, a reaction, an edit, a type WhatsApp
+     * does not support. Shown in the chat, never read by the bot nor counted as a question.
+     */
+    public const NON_CONTENT_TYPES = ['revoke', 'reaction', 'edit', 'unsupported', 'unknown', 'system', 'request_welcome', 'ephemeral', 'errors'];
+
+    public function isContent(): bool
+    {
+        return !in_array((string) $this->type, self::NON_CONTENT_TYPES, true);
+    }
+
+    /** The wamid of the message a revoke deleted */
+    public function revokedWamid(): ?string
+    {
+        return $this->type === 'revoke' ? (($this->payload ?? [])['revoke']['original_message_id'] ?? null) : null;
+    }
+
+    /**
      * What the message says for a person reading the chat: the tapped button's text instead of
      * "[interactive]", a caption or "Foto" for a photo, the shared place for a location.
      */
@@ -56,6 +73,9 @@ class WaMessage extends Model
             in_array($type, ['audio', 'voice'], true) => '🎤 Pesan suara',
             $type === 'sticker' => 'Stiker',
             $type === 'reaction' => (string) ($p['reaction']['emoji'] ?? 'Reaksi'),
+            $type === 'revoke' => 'Pesan dihapus pelanggan',
+            $type === 'edit' => 'Pesan diedit pelanggan',
+            in_array($type, ['unsupported', 'unknown'], true) => 'Jenis pesan tidak didukung',
             default => (string) $this->body,
         };
     }

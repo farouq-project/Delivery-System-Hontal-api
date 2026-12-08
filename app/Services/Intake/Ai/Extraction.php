@@ -26,6 +26,7 @@ final class Extraction
         public readonly bool $asksIfBot = false,
         public readonly bool $wantsHuman = false,
         public readonly ?Usage $usage = null,
+        public readonly bool $shopMustAnswer = false, // a question only the shop's staff can answer (not an order opener)
     ) {}
 
     /** From the model's JSON (already schema-shaped); anything unexpected is dropped */
@@ -60,6 +61,7 @@ final class Extraction
             asksIfBot: (bool) ($d['asks_if_bot'] ?? false),
             wantsHuman: (bool) ($d['wants_human'] ?? false),
             usage: $usage,
+            shopMustAnswer: (bool) ($d['shop_must_answer'] ?? false),
         );
     }
 
@@ -70,6 +72,7 @@ final class Extraction
             'customer_name' => $this->customerName, 'address_text' => $this->addressText,
             'delivery_date' => $this->deliveryDate, 'payment_method' => $this->paymentMethod, 'notes' => $this->notes,
             'salutation' => $this->salutation, 'asks_if_bot' => $this->asksIfBot, 'wants_human' => $this->wantsHuman,
+            'shop_must_answer' => $this->shopMustAnswer,
         ];
     }
 }

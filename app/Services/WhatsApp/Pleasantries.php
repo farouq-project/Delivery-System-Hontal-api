@@ -2,10 +2,13 @@
 
 namespace App\Services\WhatsApp;
 
+use App\Models\WaMessage;
+
 /**
  * Does a customer's message need a reply? Acknowledgements and thanks ("ok kak", "siap 👍",
  * "makasih min!"), emoji-only messages, stickers and reactions do not. Anything else does:
  * a question mark, any other word, or other media (photo, voice note, location, document).
+ * Deleted messages, edits and other events without content do not either.
  */
 final class Pleasantries
 {
@@ -21,12 +24,10 @@ final class Pleasantries
     /** Forms of address that may come with them */
     private const FILLERS = ['kak', 'ka', 'kk', 'kaka', 'kakak', 'min', 'admin', 'sis', 'gan', 'bos', 'pak', 'bu', 'mas', 'mba', 'mbak', 'deh', 'ya'];
 
-    /** Message types that never need a reply */
-    private const SILENT_TYPES = ['sticker', 'reaction', 'unsupported', 'system', 'request_welcome'];
-
     public static function needsReply(string $type, ?string $body): bool
     {
-        if (in_array($type, self::SILENT_TYPES, true)) {
+        // Stickers, and events without content (deleted messages, reactions, edits…)
+        if ($type === 'sticker' || in_array($type, WaMessage::NON_CONTENT_TYPES, true)) {
             return false;
         }
         if (!in_array($type, ['text', 'button', 'interactive'], true)) {

@@ -55,7 +55,10 @@ use Illuminate\Support\Str;
  * - The order is an ordinary order: notifications, tracking and alerts work as for any other.
  *   It is filed under the cashier "Chat WhatsApp" and its product lines are stored with prices.
  * - Answers go out after a natural delay (IntakeScheduler). Asked whether it is a bot, it says
- *   so; asked again, or asked something it cannot answer, it hands the chat to the admin.
+ *   so; asked again, or clearly asked something only the shop can answer, it hands the chat to
+ *   the admin. A greeting or "mau pesan bisa?" always goes on with the order.
+ * - The model sees only this chat order's own messages, never older requests, deleted messages,
+ *   reactions or edits.
  * - A message about an order already made (e.g. "tambah 1 kg") never changes it: the admin is
  *   alerted with the request and the order.
  */
@@ -133,19 +136,24 @@ class IntakeEngine
             if ($active?->isOpen()) {
                 throw new IntakeException('The bot is already taking an order in this chat.');
             }
-            $active?->update(['status' => 'cancelled', 'closed_at' => now()]); // a handed-over one is replaced
-
             $inbound = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)->where('direction', 'inbound');
             if ($fromMessageId) {
                 $from = $fromMessageId;
             } else {
+                // The customer's recent messages, never from before a closed chat order or the admin's "Mark handled".
+                // A handed-over one being replaced: what it read stays behind, what came since is read.
                 $since = now()->subMinutes((int) config('intake.lookback_minutes', 120));
+                $after = false;
                 $lastClosed = WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)->max('closed_at');
-                if ($lastClosed && Carbon::parse($lastClosed)->gt($since)) {
-                    $since = Carbon::parse($lastClosed);
+                foreach ([$lastClosed, $conversation->handled_at] as $cut) {
+                    if ($cut && Carbon::parse($cut)->gte($since)) {
+                        [$since, $after] = [Carbon::parse($cut), true];
+                    }
                 }
-                $from = (clone $inbound)->where('created_at', '>=', $since)->min('id');
+                $from = (clone $inbound)->where('created_at', $after ? '>' : '>=', $since)->whereNotIn('type', WaMessage::NON_CONTENT_TYPES)
+                    ->when($active, fn ($q) => $q->where('id', '>', (int) $active->last_processed_message_id))->min('id');
             }
+            $active?->update(['status' => 'cancelled', 'closed_at' => now()]); // a handed-over one is replaced
             // The chat's customer, or one added in Hontal since the chat began (matched by phone like the webhook)
             $customer = $conversation->customer_id
                 ? Customer::withoutGlobalScope(MerchantScope::class)->find($conversation->customer_id)
@@ -179,27 +187,32 @@ class IntakeEngine
         if (!$settings->intakes() || !$settings->intake_keywords_enabled || WaIntake::activeFor($conversation->id)) {
             return;
         }
-        if ($this->overBudget((int) $message->merchant_id)) {
-            return;
-        }
-        [$provider, $model] = $this->ai->name();
-        try {
-            $x = $this->ai->extract($this->input((int) $message->merchant_id, null, collect(), [(string) $message->body]));
-        } catch (AiException $e) {
-            $this->logUsage((int) $message->merchant_id, null, $e->usage, $provider, $model, 'classify', $e->getMessage());
-            return;
-        }
-        $log = $this->logUsage((int) $message->merchant_id, null, $x->usage, $provider, $model, 'classify');
-        if ($x->intent !== 'order') {
-            return;
+        $x = $log = null;
+        if (!Openers::only((string) $message->body)) { // "halo kak mau pesan" needs no model
+            if ($this->overBudget((int) $message->merchant_id)) {
+                return;
+            }
+            [$provider, $model] = $this->ai->name();
+            try {
+                $x = $this->ai->extract($this->input((int) $message->merchant_id, null, collect(), [(string) $message->body]));
+            } catch (AiException $e) {
+                $this->logUsage((int) $message->merchant_id, null, $e->usage, $provider, $model, 'classify', $e->getMessage());
+                return;
+            }
+            $log = $this->logUsage((int) $message->merchant_id, null, $x->usage, $provider, $model, 'classify');
+            if ($x->intent !== 'order') {
+                return;
+            }
         }
         try {
             $intake = $this->start($conversation, 'keyword', null, $message->id);
         } catch (IntakeException) {
             return;
         }
-        $log->update(['wa_intake_id' => $intake->id]);
-        $this->count($intake, $x->usage);
+        if ($log) {
+            $log->update(['wa_intake_id' => $intake->id]);
+            $this->count($intake, $x->usage);
+        }
         $this->scheduler->nudge($intake);
     }
 
@@ -271,11 +284,18 @@ class IntakeEngine
         if ($messages->isEmpty() && $this->prefix === null && !$nudge) {
             return; // nothing new (e.g. a second run for the same webhook)
         }
-        $this->firstNew = (int) ($messages->min('id') ?? PHP_INT_MAX);
+        // Deleted messages and the messages they deleted, reactions, edits: never read nor answered
+        $revoked = $messages->map(fn (WaMessage $m) => $m->revokedWamid())->filter()->values()->all();
+        $content = $messages->filter(fn (WaMessage $m) => $m->isContent() && !($m->wamid && in_array($m->wamid, $revoked, true)))->values();
+        $this->firstNew = (int) ($content->min('id') ?? PHP_INT_MAX);
         if ($messages->isNotEmpty()) {
             WaMessage::withoutGlobalScope(MerchantScope::class)->whereIn('id', $messages->pluck('id'))->update(['wa_intake_id' => $intake->id]);
-            $intake->update(['last_processed_message_id' => $messages->max('id'), 'last_customer_message_at' => $messages->last()->created_at ?? now()]);
-            $this->read($intake, $messages);
+            $intake->update(['last_processed_message_id' => $messages->max('id')]
+                + ($content->isNotEmpty() ? ['last_customer_message_at' => $content->last()->created_at ?? now()] : []));
+            if ($content->isEmpty() && $this->prefix === null && !$nudge) {
+                return; // nothing to answer; the silence clock goes on
+            }
+            $this->read($intake, $content);
         }
         if ($intake->isOpen()) {
             $this->advance($intake);
@@ -362,10 +382,14 @@ class IntakeEngine
             return;
         }
         if ($intake->status === 'payment_review' || ($intake->status === 'awaiting_payment' && $intake->payment_method === 'gateway')) {
-            if (Pleasantries::needsReply('text', $text)) {
+            if (Pleasantries::needsReply('text', $text) && !Openers::only($text)) {
                 // The total is being paid or checked: no automatic change; the admin answers
                 $this->handover($intake, 'order_change', $this->replies($intake)->cannotAnswer(), '"' . Str::limit($text, 300) . '"');
             }
+            return;
+        }
+        if (Openers::only($text)) {
+            $this->chatty = true; // "halo kak mau pesan bisa?": the bot asks what to order (or its question again)
             return;
         }
         if ($intake->pending_question === 'address_detail' && ($no = QuickReply::yesNo($text)) === false) {
@@ -414,10 +438,13 @@ class IntakeEngine
                 }
                 break;
             case 'question':
-                if (!$x->asksIfBot) { // a question the bot cannot answer: the admin takes over
+                // Only a clear question for the shop, with nothing to order in it, goes to the admin.
+                // "mau pesan bisa?" or an unsure reading: the bot goes on and asks what to order.
+                if (!$x->asksIfBot && $x->shopMustAnswer && !$this->hasOrderDetails($x) && !Openers::only($text)) {
                     $this->handover($intake, 'cannot_answer', $this->replies($intake)->cannotAnswer(), '"' . Str::limit($text, 300) . '"');
                     return;
                 }
+                $this->chatty = true;
                 break;
             case 'smalltalk':
                 $this->chatty = true;
@@ -1033,6 +1060,7 @@ class IntakeEngine
     {
         $intake->update(['status' => 'handed_over', 'handover_reason' => $reason, 'pending_question' => null, 'waiting_since' => null,
                          'reply_due_at' => null, 'reply_nudge' => false]);
+        $this->prefix = null; // never "Halo kak" and the handover in one message
         if ($tell !== false && $reason !== 'window_closed') {
             $this->say($intake, is_string($tell) ? $tell : $this->replies($intake)->handover());
         }
@@ -1072,7 +1100,7 @@ class IntakeEngine
     {
         $settings = TenantWaSetting::forMerchant((int) $conversation->merchant_id);
         if (!$settings->intakes() || !Pleasantries::needsReply((string) $message->type, $message->body)
-            || WaIntake::openFor($conversation->id)) {
+            || ($message->type === 'text' && Openers::only((string) $message->body)) || WaIntake::openFor($conversation->id)) {
             return false;
         }
         $recent = WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)
@@ -1181,13 +1209,26 @@ class IntakeEngine
         $this->reopen($intake);
     }
 
-    /** Back to the bot after a pause; what was said meanwhile was handled by the admin */
+    /**
+     * Back to the bot after a pause. The customer's messages received meanwhile are read on the
+     * next run (after the natural delay), except those the admin already answered or marked
+     * handled; with none, the bot asks its current question again.
+     */
     private function reopen(WaIntake $intake): void
     {
+        $last = (int) $intake->last_processed_message_id;
+        $messages = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $intake->wa_conversation_id)->where('id', '>', $last);
+        // The admin's last real answer: a reply from Hontal or the WhatsApp app, not just "#bot"
+        $answered = (clone $messages)->where('direction', 'outbound')->whereIn('event', ['reply', 'app_reply'])->orderByDesc('id')->get(['id', 'body'])
+            ->first(fn (WaMessage $m) => trim((string) preg_replace('/#(order|pesan|pesanan|bot|stop)\b/iu', '', (string) $m->body)) !== '');
+        $handled = WaConversation::withoutGlobalScope(MerchantScope::class)->whereKey($intake->wa_conversation_id)->value('handled_at');
+        $skip = max(
+            $answered ? (int) (clone $messages)->where('direction', 'inbound')->where('id', '<', $answered->id)->max('id') : 0,
+            $handled ? (int) (clone $messages)->where('direction', 'inbound')->where('created_at', '<=', $handled)->max('id') : 0,
+        );
         $intake->update([
             'status' => 'collecting', 'handover_reason' => null, 'retries' => array_intersect_key($intake->retries ?? [], ['saved_offer' => 1]),
-            'last_processed_message_id' => max((int) $intake->last_processed_message_id, (int) WaMessage::withoutGlobalScope(MerchantScope::class)
-                ->where('wa_conversation_id', $intake->wa_conversation_id)->where('direction', 'inbound')->max('id')),
+            'last_processed_message_id' => max($last, $skip),
         ]);
     }
 
@@ -1376,15 +1417,27 @@ class IntakeEngine
         ];
     }
 
-    /** The chat before the new messages (last 8), as context */
+    /**
+     * The chat before the new messages (last 8), as context: only this chat order's own part, from
+     * its first message on, and nothing from before the admin's "Mark handled". Older requests
+     * (e.g. a change to yesterday's order) were handled and must not colour the reading.
+     */
     private function history(WaIntake $intake): Collection
     {
-        return WaMessage::withoutGlobalScope(MerchantScope::class)
-            ->where('wa_conversation_id', $intake->wa_conversation_id)
-            ->where('id', '<', $this->firstNew)
-            ->whereIn('direction', ['inbound', 'outbound'])->where(fn ($q) => $q->whereNull('event')->orWhereIn('event', ['intake_bot', 'app_reply', 'reply', 'auto_reply']))
-            ->orderByDesc('id')->limit(8)->get(['direction', 'body'])->reverse()->values()
-            ->map(fn ($m) => ['from' => $m->direction === 'inbound' ? 'customer' : 'shop', 'text' => Str::limit(preg_replace('/\n\[.*\]$/u', '', (string) $m->body), 300)]);
+        $from = (int) WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $intake->id)->min('id');
+        if (!$from || $from >= $this->firstNew) {
+            return collect(); // the first run: its messages are the new ones
+        }
+        $handled = WaConversation::withoutGlobalScope(MerchantScope::class)->whereKey($intake->wa_conversation_id)->value('handled_at');
+        $chat = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $intake->wa_conversation_id)
+            ->where('id', '>=', $from)->where('id', '<', $this->firstNew)->when($handled, fn ($q) => $q->where('created_at', '>', $handled));
+        $revoked = (clone $chat)->where('type', 'revoke')->get(['id', 'type', 'payload'])->map(fn (WaMessage $m) => $m->revokedWamid())->filter()->all();
+        return $chat->whereNotIn('type', WaMessage::NON_CONTENT_TYPES)
+            ->where(fn ($q) => $q->where('direction', 'inbound')->orWhereIn('event', ['intake_bot', 'app_reply', 'reply', 'auto_reply']))
+            ->orderByDesc('id')->limit(8)->get()->reverse()
+            ->reject(fn (WaMessage $m) => $m->wamid && in_array($m->wamid, $revoked, true))->values()
+            ->map(fn (WaMessage $m) => ['from' => $m->direction === 'inbound' ? 'customer' : 'shop',
+                                        'text' => Str::limit(preg_replace('/\n\[.*\]$/u', '', $m->displayText()), 300)]);
     }
 
     private function overBudget(int $merchantId): bool
@@ -1486,7 +1539,14 @@ class IntakeEngine
             'intent' => $x->intent, 'items' => $x->items, 'replaceItems' => $x->replaceItems, 'customerName' => $x->customerName,
             'addressText' => $x->addressText, 'deliveryDate' => $x->deliveryDate, 'paymentMethod' => $x->paymentMethod, 'notes' => $x->notes,
             'salutation' => $x->salutation, 'asksIfBot' => $x->asksIfBot, 'wantsHuman' => $x->wantsHuman, 'usage' => $x->usage,
+            'shopMustAnswer' => $x->shopMustAnswer,
         ];
+    }
+
+    /** The model read something to order from the messages */
+    private function hasOrderDetails(Extraction $x): bool
+    {
+        return $x->items || $x->addressText || $x->customerName || $x->paymentMethod || $x->deliveryDate;
     }
 
     /** The map address with the customer's details, as a customer's saved address */

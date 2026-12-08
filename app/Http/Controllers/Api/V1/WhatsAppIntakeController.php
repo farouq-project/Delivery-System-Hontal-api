@@ -79,9 +79,10 @@ class WhatsAppIntakeController extends Controller
         $customers = Customer::withoutGlobalScope(MerchantScope::class)->whereIn('id', $chats->pluck('customer_id')->filter())->pluck('customer_name', 'id');
         $intakes = WaIntake::withoutGlobalScope(MerchantScope::class)->whereIn('wa_conversation_id', $chats->pluck('id'))
             ->whereNotIn('status', WaIntake::CLOSED)->get()->keyBy('wa_conversation_id');
-        // The last few messages of each chat (customer, bot and admin), newest last
+        // The last few messages of each chat (customer, bot and admin), newest last; reactions and edits left out
         $recent = WaMessage::withoutGlobalScope(MerchantScope::class)->whereIn('wa_conversation_id', $chats->pluck('id'))
             ->where(fn ($q) => $q->where('direction', 'inbound')->orWhereIn('event', ['intake_bot', 'app_reply', 'reply', 'auto_reply']))
+            ->where(fn ($q) => $q->whereNotIn('type', WaMessage::NON_CONTENT_TYPES)->orWhere('type', 'revoke'))
             ->where('created_at', '>=', now()->subDays(3))->orderByDesc('id')->limit(600)->get()
             ->groupBy('wa_conversation_id')->map(fn ($rows) => $rows->take(3)->reverse()->values());
 
@@ -91,13 +92,22 @@ class WhatsAppIntakeController extends Controller
                 'phone' => PhoneNumber::display($c->wa_id), 'last_inbound_at' => $c->last_inbound_at, 'window_open' => $c->windowOpen(),
                 'last_message' => ($recent[$c->id] ?? collect())->where('direction', 'inbound')->last()?->displayText(),
                 'messages' => ($recent[$c->id] ?? collect())->map(fn (WaMessage $m) => self::chatRow($m))->values(),
-                // Waiting for a reply since: the unanswered stretch, or the customer's message when it is the last one
-                'waiting_since' => $c->unanswered_since ?? (($recent[$c->id] ?? collect())->last()?->direction === 'inbound' ? $c->last_inbound_at : null),
+                // Waiting for a reply since: the unanswered stretch, or the customer's last message (a deleted one does not count)
+                'waiting_since' => $c->waitingSince(($recent[$c->id] ?? collect())->filter(fn (WaMessage $m) => $m->isContent())->last()),
+                'handled_at' => $c->handled_at,
                 'intake' => isset($intakes[$c->id]) ? ['id' => $intakes[$c->id]->ulid, 'status' => $intakes[$c->id]->status] : null,
             ])->values(),
             'enabled' => TenantWaSetting::forMerchant($merchantId)->intakes(),
             'timezone' => UnansweredWatcher::timezone($merchantId),
         ]]);
+    }
+
+    /** "Mark handled" in Recent chats: the admin dealt with this chat (any chat role) */
+    public function handled(Request $request, WaConversation $conversation): JsonResponse
+    {
+        abort_unless((int) $conversation->merchant_id === $this->merchantId($request), 404);
+        $conversation->markHandled();
+        return response()->json(null, 204);
     }
 
     /** The "Start order" button */
@@ -240,7 +250,7 @@ class WhatsAppIntakeController extends Controller
         $location = $m->type === 'location' ? (($m->payload ?? [])['location'] ?? null) : null;
         return [
             'id' => $m->id, 'direction' => $m->direction, 'event' => $m->event, 'type' => $m->type,
-            'body' => $m->displayText(), 'status' => $m->status, 'created_at' => $m->created_at,
+            'body' => $m->displayText(), 'status' => $m->status, 'created_at' => $m->created_at, 'deleted' => $m->type === 'revoke',
             'has_media' => $m->direction === 'inbound' && in_array($m->type, WaMessage::MEDIA_TYPES, true),
             'location' => isset($location['latitude'], $location['longitude']) ? ['latitude' => $location['latitude'], 'longitude' => $location['longitude']] : null,
         ];

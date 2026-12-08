@@ -328,6 +328,7 @@ Route::prefix('v1')->group(function () {
         Route::get('chats',                                [WhatsAppIntakeController::class, 'chats']);
         Route::get('messages/{message}/media',             [WhatsAppIntakeController::class, 'media']);
         Route::post('chats/{conversation}/start-order',    [WhatsAppIntakeController::class, 'start']);
+        Route::post('chats/{conversation}/handled',        [WhatsAppIntakeController::class, 'handled']);
     });
 
     // ─── USER MANAGEMENT (developer / super_admin / merchant_owner) ───

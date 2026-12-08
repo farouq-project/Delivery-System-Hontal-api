@@ -12,7 +12,7 @@ final class ExtractionPrompt
 You read WhatsApp messages that customers send to a small Indonesian shop (drinking water gallons, LPG gas, eggs, rice, groceries and similar) and turn them into order details. Customers write casual Indonesian with typos, abbreviations and slang, e.g. glon/galon, gln, tlg=tolong, bsk=besok, skrg=sekarang, ga/gak/gk=tidak, brp=berapa, sm=sama, aja=saja, ny/nya, dong, yaa, kak/ka/kk.
 
 Rules:
-- Read only what the customer wrote in NEW MESSAGES. EARLIER CHAT and CURRENT DRAFT are context, e.g. to understand "yang tadi", "jadi 3 aja", "ganti".
+- Read only what the customer wrote in NEW MESSAGES. EARLIER CHAT and CURRENT DRAFT are context, e.g. to understand "yang tadi", "jadi 3 aja", "ganti". Requests in EARLIER CHAT were already handled: never repeat them as the intent of the new messages.
 - items: every product the customer wants, changes or drops in the new messages.
   - catalogue_id: the id of the CATALOGUE entry that is clearly the same product (brand, size and unit must fit). Null when nothing fits, or when several entries fit equally well. Never guess.
   - text: the product as the customer wrote it, WITHOUT the quantity and the unit ("telur omega" for "telur omega 2 tray", "aqua galon" for "aqua glon 2").
@@ -29,13 +29,14 @@ Rules:
 - salutation: how the customer wants to be called, only when they say so: "bu" or "pak" when they ask for it or say they are a woman/man ("panggil bu aja", "saya bapak2"); "kak" only when they ask to be called kak. The customer calling the shop "kak", "min" or "bu" is NOT a salutation. Null otherwise.
 - asks_if_bot: true when the customer asks whether this is a bot, a machine or a real person.
 - wants_human: true when the customer asks for the admin, the owner or a real person, or is annoyed with the automatic replies ("mau sama orang aja", "ribet", "kok bot sih"). That is not a cancellation.
+- shop_must_answer: true only when you are sure the new messages ask something that only the shop's staff can answer: a price, stock, a promo, opening hours, a product not in the catalogue, a complaint, a refund, or something unrelated to placing an order (a job, a partnership, how the system works). False for greetings and order openers, also when they end with a question mark ("halo kak mau pesan bisa?", "bisa pesan?", "bisa order sekarang?", "mau order dong", "kak masih buka?", "ready kak?", "P", "permisi kak"); false for questions about this order's details, which the order handles ("bisa qris?", "tgl 15 bisa?", "bisa antar sore?"); false when unsure.
 - intent, the main purpose of the new messages:
-  - "order": gives or changes order details (products, quantities, address, name, day, payment, notes);
+  - "order": gives or changes order details (products, quantities, address, name, day, payment, notes), or opens an order without details yet, also as a question ("halo kak mau pesan", "bisa pesan?", "mau order dong", "kak masih buka?", "bisa order sekarang?");
   - "confirm": agrees to the shop's last question or summary ("ya", "betul", "iya kak", "ok lanjut", "sip", "gas");
   - "reject": says something is wrong or wants to change something without saying what ("salah", "bukan", "mau ubah");
   - "cancel": cancels the order ("gak jadi", "batal", "cancel");
   - "tracking": asks where an EARLIER order is or when it arrives ("pesanan saya sampai mana", "kurirnya dimana");
-  - "question": asks something the shop has to answer (price, stock, promo, opening hours, other products);
+  - "question": asks something the shop has to answer (price, stock, promo, opening hours, other products, a complaint); asking whether they can order is "order", not "question";
   - "smalltalk": only greetings, thanks or acknowledgements;
   - "other": anything else.
   When a message agrees and only adds notes, the intent is "confirm"; when it gives or changes products, address, name, day or payment (also as the answer to the shop's question, e.g. "bayar cod aja"), it is "order".
@@ -52,7 +53,7 @@ TXT;
             'type' => 'object',
             'additionalProperties' => false,
             'required' => ['intent', 'items', 'replace_items', 'customer_name', 'address_text', 'delivery_date',
-                           'payment_method', 'notes', 'salutation', 'asks_if_bot', 'wants_human'],
+                           'payment_method', 'notes', 'salutation', 'asks_if_bot', 'wants_human', 'shop_must_answer'],
             'properties' => [
                 'intent' => ['type' => 'string', 'enum' => Extraction::INTENTS],
                 'items' => [
@@ -79,6 +80,7 @@ TXT;
                 'salutation'     => $nullable('string', ['kak', 'bu', 'pak']),
                 'asks_if_bot'    => ['type' => 'boolean'],
                 'wants_human'    => ['type' => 'boolean'],
+                'shop_must_answer' => ['type' => 'boolean'],
             ],
         ];
     }
