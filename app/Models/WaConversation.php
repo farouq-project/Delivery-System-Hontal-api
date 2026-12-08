@@ -4,6 +4,7 @@ namespace App\Models;
 
 use App\Models\Scopes\MerchantScope;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Support\Carbon;
 
 class WaConversation extends Model
 {
@@ -65,7 +66,7 @@ class WaConversation extends Model
     }
 
     /** Waiting for a reply since (null when answered or marked handled) */
-    public function waitingSince(?WaMessage $lastMessage): ?\Illuminate\Support\Carbon
+    public function waitingSince(?WaMessage $lastMessage): ?Carbon
     {
         $since = $this->unanswered_since ?? ($lastMessage?->direction === 'inbound' ? $this->last_inbound_at : null);
         return $since && $this->handled_at && $this->handled_at->gte($since) ? null : $since;
