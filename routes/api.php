@@ -172,6 +172,8 @@ Route::prefix('v1')->group(function () {
         Route::post('routes/{route}/reoptimize',     [RouteController::class, 'reoptimize']);
         Route::patch('routes/{route}/stops/{stop}',  [RouteController::class, 'updateStop']);
         Route::post('routes/{route}/assignments/{assignment}/reorder', [RouteController::class, 'reorderStops']);
+        Route::post('routes/{route}/assignments/{assignment}/optimise', [RouteController::class, 'optimiseAssignment']);
+        Route::post('routes/{route}/sequence-changes/{change}/undo', [RouteController::class, 'undoSequenceChange'])->whereNumber('change');
         Route::post('routes/road-paths', RoadPathController::class)->middleware('throttle:30,1');
         Route::delete('routes/{route}/stops/{stop}', [RouteController::class, 'removeStop']);
         Route::apiResource('routes', RouteController::class)->except(['store']);

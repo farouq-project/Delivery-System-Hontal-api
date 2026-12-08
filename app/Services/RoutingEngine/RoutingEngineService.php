@@ -11,8 +11,10 @@ use App\Models\RouteStop;
 use App\Services\DistanceMatrix\GoogleDistanceMatrixService;
 use App\Services\RoutingEngine\Clustering\GeographicClusterer;
 use App\Services\RoutingEngine\Optimization\NearestNeighborSolver;
+use App\Services\RoutingEngine\Optimization\PathOptimizer;
 use App\Services\RoutingEngine\Optimization\TwoOptImprover;
 use App\Services\RoutingEngine\Preprocessing\HaversineMatrix;
+use App\Services\RoutingEngine\Preprocessing\RoadMatrix;
 use App\Services\RoutingEngine\Scheduling\BatchSeparator;
 use App\Services\RoutingEngine\Scheduling\TimeWindowClassifier;
 use App\Services\RoutingEngine\Scoring\DistanceScorer;
@@ -38,6 +40,8 @@ class RoutingEngineService
         private HaversineMatrix             $haversineMatrix,
         private BatchSeparator              $batchSeparator,
         private TimeWindowClassifier        $twClassifier,
+        private RoadMatrix                  $roadMatrix,
+        private PathOptimizer               $pathOptimizer,
     ) {}
 
     public function generate(Merchant $merchant, string $routeDate): Route
@@ -116,9 +120,9 @@ class RoutingEngineService
      * V2 pipeline:
      *   1. Batch separation (morning / afternoon / late)
      *   2. Geographic clustering (0.01° grid)
-     *   3. Haversine NxN matrix (O(N²) pre-compute)
+     *   3. Road distance NxN matrix (openrouteservice; Haversine when it is not available)
      *   4. Per-batch: NN solve with geographic group_keys
-     *   5. Per-batch: 2-opt improvement (economy skips)
+     *   5. Per-batch: 2-opt, then 2-opt/Or-opt by road (economy skips)
      *   6. Per-batch: tier sort (HIGH → NORMAL → FLEXIBLE)
      *   7. Google refinement for ETAs (optimized mode only)
      *   8. ETA calculation from final matrix
@@ -154,14 +158,15 @@ class RoutingEngineService
             $stopsData[$id]['group_key'] = $clusterMap[$id] ?? null;
         }
 
-        // Step 3 — Haversine matrix (index 0 = origin/depot, 1..N = stops)
+        // Step 3 — distances by road (index 0 = origin/depot, 1..N = stops); straight lines mislead in
+        // housing estates (lakes, gates, dead ends), so the road is used whenever the service answers
         $allPoints = [$origin];
         $indexMap  = [];
         foreach ($locatedOrders as $order) {
             $allPoints[]          = ['lat' => (float) $order->delivery_latitude, 'lng' => (float) $order->delivery_longitude];
             $indexMap[$order->id] = count($allPoints) - 1;
         }
-        $hvMatrix = $this->haversineMatrix->build($allPoints);
+        ['matrix' => $hvMatrix, 'source' => $matrixSource] = $this->roadMatrix->build($allPoints);
 
         // Step 4–6 — per-batch: NN → 2-opt → tier sort
         $classified    = $this->twClassifier->classify($scoredOrders);
@@ -169,6 +174,7 @@ class RoutingEngineService
         $distanceBefore = 0.0;
         $distanceAfter  = 0.0;
 
+        $batchStart = 0; // each batch goes on from the last stop of the one before
         foreach ($this->batchSeparator->batchOrder() as $batch) {
             $batchStops = array_filter(
                 $stopsData,
@@ -183,9 +189,13 @@ class RoutingEngineService
             // Measure before 2-opt
             $distanceBefore += $this->totalDistance($batchIds, $indexMap, $hvMatrix);
 
-            // 2-opt (economy mode skips)
+            // 2-opt, then the road-aware 2-opt/Or-opt (economy mode skips)
             if (in_array($mode, ['balanced', 'optimized'])) {
                 $batchIds = $this->twoOpt->improve($batchIds, $hvMatrix, $indexMap);
+                $metres   = array_map(fn ($row) => array_map(fn ($c) => (float) $c['distance_m'], $row), $hvMatrix);
+                $byIndex  = array_flip(array_map(fn ($id) => $indexMap[$id], $batchIds));
+                $batchIds = array_map(fn ($idx) => $batchIds[$byIndex[$idx]],
+                    $this->pathOptimizer->improve($batchStart, array_map(fn ($id) => $indexMap[$id], $batchIds), $metres));
             }
 
             $distanceAfter += $this->totalDistance($batchIds, $indexMap, $hvMatrix);
@@ -193,6 +203,7 @@ class RoutingEngineService
             // Tier sort within this batch: HIGH → NORMAL → FLEXIBLE
             $batchIds    = $this->twClassifier->sortByTier($batchIds, $classified);
             $orderedIds  = array_merge($orderedIds, $batchIds);
+            $batchStart  = $indexMap[end($batchIds)];
         }
 
         // Step 7 — Google refinement for final ETAs (optimized mode only)
@@ -230,6 +241,7 @@ class RoutingEngineService
             'quality_score'     => $qualityScore,
             'batch_count'       => $batchCount,
         ];
+        Log::info('[ROUTE V2] distances', ['source' => $matrixSource, 'points' => count($allPoints)]);
 
         return [$orderedIds, $totalDistM, $etaData, $analytics];
     }

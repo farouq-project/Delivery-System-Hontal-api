@@ -9,8 +9,11 @@ use App\Models\DeliveryOrder;
 use App\Models\Driver;
 use App\Models\Route;
 use App\Models\RouteAssignment;
+use App\Models\RouteSequenceChange;
 use App\Models\RouteStop;
 use App\Services\OrderService;
+use App\Services\RoutingEngine\AssignmentOptimizer;
+use App\Services\RoutingEngine\RouteChangedException;
 use App\Services\RoutingEngine\RoutingEngineService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -260,8 +263,55 @@ class RouteController extends Controller
             return response()->json(['message' => $error], 422);
         }
 
+        $before = RouteStop::where('route_assignment_id', $assignment->id)->orderBy('stop_sequence')->pluck('id')->map(fn ($id) => (int) $id)->all();
         $this->applyStopOrder($assignment, $ids);
+        AssignmentOptimizer::recordManual($assignment, $before, $ids, $request->user()); // these stops keep their place when optimised again
 
+        return response()->json(['data' => $this->loadFullRoute($route)]);
+    }
+
+    /**
+     * "Optimise again" for one driver: the shortest order by road for the stops not done yet.
+     * apply=false shows the distance before and after; apply=true writes it, and it can be undone.
+     */
+    public function optimiseAssignment(Request $request, Route $route, RouteAssignment $assignment, AssignmentOptimizer $optimizer)
+    {
+        $this->authorizeMerchant($request, $route->merchant_id);
+        abort_if((int) $assignment->route_id !== (int) $route->id, 404);
+        if (!$this->canReorder($request)) {
+            return response()->json(['message' => 'Only the owner or an admin can change stop numbers.'], 403);
+        }
+        if (!$assignment->driver_id) {
+            return response()->json(['message' => 'Only a driver’s stops can be optimised.'], 422);
+        }
+        $apply = $request->boolean('apply');
+        try {
+            $plan = $optimizer->plan($assignment);
+            $change = $apply && $plan['moved'] > 0 ? $optimizer->apply($assignment, $plan, $request->user()) : null;
+        } catch (RouteChangedException $e) {
+            return response()->json(['message' => $e->getMessage()], 409);
+        } catch (\RuntimeException $e) {
+            return response()->json(['message' => $e->getMessage()], 422);
+        }
+        return response()->json(['data' => [
+            'plan' => $plan, 'change' => $change?->only(['id', 'before_m', 'after_m', 'before_min', 'after_min', 'distance_source']),
+            'route' => $apply ? $this->loadFullRoute($route) : null,
+        ]]);
+    }
+
+    /** Puts a driver's stops back as they were before "Optimise again" (only when nothing changed since) */
+    public function undoSequenceChange(Request $request, Route $route, int $change, AssignmentOptimizer $optimizer)
+    {
+        $this->authorizeMerchant($request, $route->merchant_id);
+        if (!$this->canReorder($request)) {
+            return response()->json(['message' => 'Only the owner or an admin can change stop numbers.'], 403);
+        }
+        $record = RouteSequenceChange::withoutGlobalScopes()->where('route_id', $route->id)->findOrFail($change);
+        try {
+            $optimizer->undo($record, $request->user());
+        } catch (RouteChangedException $e) {
+            return response()->json(['message' => $e->getMessage()], 409);
+        }
         return response()->json(['data' => $this->loadFullRoute($route)]);
     }
 
