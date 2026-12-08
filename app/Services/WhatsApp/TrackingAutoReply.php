@@ -59,6 +59,28 @@ class TrackingAutoReply
         return Cache::lock("wa:auto-reply:{$order->id}", 10)->get(fn () => $this->reply($account, $conversation, $settings, $order)) ?: null;
     }
 
+    /**
+     * The tracking link for one order, for the chat-order bot answering "sudah sampai mana?" after an
+     * order: whatever the auto-reply switch, but only with public tracking on and not again within
+     * the cooldown. Null when nothing was sent.
+     */
+    public function linkFor(WaAccount $account, WaConversation $conversation, DeliveryOrder $order, ?WaMessage $inbound = null): ?WaMessage
+    {
+        if (!(bool) (MerchantSetting::where('merchant_id', $account->merchant_id)->value('public_tracking_enabled') ?? true)) {
+            return null;
+        }
+        $inbound?->update(['order_id' => $order->id]);
+        $settings = TenantWaSetting::forMerchant((int) $account->merchant_id);
+        return Cache::lock("wa:auto-reply:{$order->id}", 10)->get(fn () => $this->reply($account, $conversation, $settings, $order)) ?: null;
+    }
+
+    /** Sent within the cooldown already */
+    public function recentlySent(DeliveryOrder $order): bool
+    {
+        return WaMessage::withoutGlobalScope(MerchantScope::class)->where('order_id', $order->id)->where('event', 'auto_reply')
+            ->where('created_at', '>=', now()->subMinutes($this->cooldown()))->exists();
+    }
+
     public static function matches(string $text, array $keywords): bool
     {
         return TrackingKeywords::matches($text, $keywords);

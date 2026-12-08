@@ -88,6 +88,8 @@ class WhatsAppSettingsController extends Controller
             'intake_greeting'          => 'sometimes|nullable|string|max:500',
             'intake_bot_reply'         => 'sometimes|nullable|string|max:500',
             'intake_cannot_answer'     => 'sometimes|nullable|string|max:500',
+            'intake_change_reply'      => 'sometimes|nullable|string|max:500',
+            'intake_followup_ai_cap'   => 'sometimes|integer|min:1|max:50',
             'intake_reply_delay_min'   => 'sometimes|integer|min:0|max:600',
             'intake_reply_delay_max'   => 'sometimes|integer|min:0|max:600',
             'intake_remind_minutes'    => 'sometimes|integer|min:1|max:1380',
@@ -101,7 +103,7 @@ class WhatsAppSettingsController extends Controller
         if ((int) $pick('intake_expire_minutes') <= (int) $pick('intake_remind_minutes')) {
             return response()->json(['message' => 'The chat must expire after the reminder.', 'errors' => ['intake_expire_minutes' => ['Must be later than the reminder.']]], 422);
         }
-        foreach (['intake_greeting', 'intake_bot_reply', 'intake_cannot_answer'] as $key) {
+        foreach (['intake_greeting', 'intake_bot_reply', 'intake_cannot_answer', 'intake_change_reply'] as $key) {
             if (array_key_exists($key, $data)) {
                 $data[$key] = trim((string) $data[$key]) !== '' ? trim((string) $data[$key]) : null; // empty = the default text
             }
@@ -537,8 +539,9 @@ class WhatsAppSettingsController extends Controller
             'intake' => $settings->only(['intake_enabled', 'intake_keywords_enabled', 'intake_keywords', 'intake_ai_budget_usd',
                                          'intake_cod_enabled', 'intake_transfer_enabled', 'intake_bank_details',
                                          'payment_gateway_enabled', 'payment_gateway', 'payment_gateway_client_key', 'payment_gateway_sandbox',
-                                         'intake_greeting', 'intake_bot_reply', 'intake_cannot_answer'])
+                                         'intake_greeting', 'intake_bot_reply', 'intake_cannot_answer', 'intake_change_reply'])
                 + [
+                    'intake_followup_ai_cap' => (int) ($settings->intake_followup_ai_cap ?? 10),
                     'intake_reply_delay_min' => (int) ($settings->intake_reply_delay_min ?? 90),
                     'intake_reply_delay_max' => (int) ($settings->intake_reply_delay_max ?? 150),
                     'intake_remind_minutes' => \App\Services\Intake\IntakeEngine::silenceMinutes($settings)[0],
@@ -547,6 +550,7 @@ class WhatsAppSettingsController extends Controller
                         'greeting' => \App\Services\Intake\IntakeReplies::DEFAULT_GREETING,
                         'bot_reply' => \App\Services\Intake\IntakeReplies::DEFAULT_BOT_REPLY,
                         'cannot_answer' => \App\Services\Intake\IntakeReplies::DEFAULT_CANNOT_ANSWER,
+                        'change_reply' => \App\Services\Intake\IntakeReplies::DEFAULT_CHANGE_REPLY,
                     ],
                     'has_gateway_server_key' => (bool) $settings->payment_gateway_server_key,
                     'default_keywords' => config('intake.default_keywords'),

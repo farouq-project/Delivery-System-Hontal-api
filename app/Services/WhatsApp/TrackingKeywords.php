@@ -10,6 +10,16 @@ namespace App\Services\WhatsApp;
  */
 final class TrackingKeywords
 {
+    /**
+     * Status questions the chat-order bot answers after an order (with the merchant's own
+     * tracking keywords); also what the "assigned" notification answers.
+     */
+    public const STATUS = [
+        'sampai mana', 'kapan sampai', 'jam berapa sampai', 'estimasi', 'posisi', 'kurirnya dimana', 'dimana kurirnya',
+        'kapan dikirim', 'kapan diantar', 'kapan datang', 'sudah dikirim', 'sudah diantar', 'sudah jalan', 'sudah berangkat',
+        'sudah sampai', 'belum sampai', 'belum datang', 'belum dikirim', 'belum diantar', 'status pesanan',
+    ];
+
     /** Chat spellings mapped to the word keywords use */
     private const ALIASES = [
         'smpai' => 'sampai', 'smpe' => 'sampai', 'sampe' => 'sampai', 'sampek' => 'sampai', 'nyampe' => 'sampai',

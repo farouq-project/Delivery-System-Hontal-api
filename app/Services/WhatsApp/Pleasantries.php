@@ -19,6 +19,7 @@ final class Pleasantries
         'iya', 'iyaa', 'iyaaa', 'iyap', 'iy', 'y', 'yy', 'ya', 'yaa', 'yup', 'yoi', 'yes',
         'terima', 'kasih', 'terimakasih', 'trimakasih', 'trims', 'makasih', 'makasi', 'maksih', 'mksh', 'mksih', 'makaci',
         'thanks', 'thank', 'thankyou', 'you', 'thx', 'tq', 'ty', 'tks', 'banyak', 'sama', 'hehe', 'hihi', 'wkwk',
+        'ditunggu', 'tunggu', 'tungguin',
     ];
 
     /** Forms of address that may come with them */

@@ -34,6 +34,7 @@ class WaIntake extends Model
         'pending_question', 'retries', 'last_processed_message_id', 'last_customer_message_at', 'waiting_since', 'reply_due_at', 'reply_nudge', 'reminded_at',
         'ai_calls', 'ai_input_tokens', 'ai_cached_tokens', 'ai_output_tokens', 'ai_cost_usd',
         'completed_at', 'closed_at',
+        'followup_paused_at', 'followup_pause_reason', 'followup_quiet_until', 'followup_handovers', 'followup_ai_calls',
     ];
 
     protected $hidden = ['payment_proof_path'];
@@ -59,7 +60,14 @@ class WaIntake extends Model
         'reminded_at'              => 'datetime',
         'completed_at'             => 'datetime',
         'closed_at'                => 'datetime',
+        'followup_paused_at'       => 'datetime',
+        'followup_quiet_until'     => 'datetime',
+        'followup_handovers'       => 'integer',
+        'followup_ai_calls'        => 'integer',
     ];
+
+    /** After-order mode: the order is not finished yet (or delivered within the last hours: status questions only) */
+    public const FOLLOWUP_ORDER_STATUSES = ['pending', 'assigned', 'in_progress'];
 
     public function scopeOpen(Builder $query): Builder
     {
@@ -83,6 +91,12 @@ class WaIntake extends Model
     {
         return static::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversationId)
             ->whereNotIn('status', self::CLOSED)->latest('id')->first();
+    }
+
+    /** The bot is not answering this chat after the order (paused, or quiet while the admin replies) */
+    public function followupPaused(): bool
+    {
+        return $this->followup_paused_at !== null || ($this->followup_quiet_until && $this->followup_quiet_until->isFuture());
     }
 
     public function conversation()

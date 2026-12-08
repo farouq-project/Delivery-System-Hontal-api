@@ -31,7 +31,8 @@ class TenantWaSetting extends Model
         'intake_enabled', 'intake_keywords_enabled', 'intake_keywords', 'intake_ai_budget_usd',
         'intake_cod_enabled', 'intake_transfer_enabled', 'intake_bank_details',
         'payment_gateway_enabled', 'payment_gateway', 'payment_gateway_server_key', 'payment_gateway_client_key', 'payment_gateway_sandbox',
-        'intake_greeting', 'intake_bot_reply', 'intake_cannot_answer', 'intake_reply_delay_min', 'intake_reply_delay_max',
+        'intake_greeting', 'intake_bot_reply', 'intake_cannot_answer', 'intake_change_reply', 'intake_followup_ai_cap',
+        'intake_reply_delay_min', 'intake_reply_delay_max',
         'intake_remind_minutes', 'intake_expire_minutes',
     ];
 
@@ -67,6 +68,7 @@ class TenantWaSetting extends Model
         'payment_gateway_enabled'  => 'boolean',
         'payment_gateway_server_key' => 'encrypted',
         'payment_gateway_sandbox'  => 'boolean',
+        'intake_followup_ai_cap'   => 'integer',
         'intake_reply_delay_min'   => 'integer',
         'intake_reply_delay_max'   => 'integer',
         'intake_remind_minutes'    => 'integer',
@@ -96,6 +98,7 @@ class TenantWaSetting extends Model
                 'intake_transfer_enabled'  => false,
                 'payment_gateway_enabled'  => false,
                 'payment_gateway_sandbox'  => true,
+                'intake_followup_ai_cap'   => 10,
                 'intake_reply_delay_min'   => 90,
                 'intake_reply_delay_max'   => 150,
                 'intake_remind_minutes'    => 60,

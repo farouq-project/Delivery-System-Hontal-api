@@ -27,6 +27,7 @@ use App\Services\Payments\PaymentGateways;
 use App\Services\WhatsApp\Pleasantries;
 use App\Services\WhatsApp\PhoneNumber;
 use App\Services\WhatsApp\TrackingAutoReply;
+use App\Services\WhatsApp\TrackingKeywords;
 use App\Services\WhatsApp\UnansweredWatcher;
 use App\Services\WhatsApp\WhatsAppClient;
 use Illuminate\Support\Carbon;
@@ -59,8 +60,14 @@ use Illuminate\Support\Str;
  *   the admin. A greeting or "mau pesan bisa?" always goes on with the order.
  * - The model sees only this chat order's own messages, never older requests, deleted messages,
  *   reactions or edits.
- * - A message about an order already made (e.g. "tambah 1 kg") never changes it: the admin is
- *   alerted with the request and the order.
+ * - Once the items are known the customer sees the prices and the total, then the address is
+ *   asked; then the payment and the final summary.
+ * - After the order the bot stays with the customer until it is delivered, failed or cancelled
+ *   ("after-order mode"): rules first (status questions, thanks), the AI only when needed and at
+ *   most intake_followup_ai_cap times per order. A change request (e.g. "tambah 1 kg") never
+ *   changes the order: the admin is alerted and confirms. More than three hand-overs for one
+ *   order, or "#stop", pause the bot in that chat; an admin reply from the WhatsApp Business app
+ *   keeps it quiet for 10 minutes.
  */
 class IntakeEngine
 {
@@ -80,7 +87,20 @@ class IntakeEngine
         'window_closed' => 'jendela 24 jam WhatsApp sudah tertutup',
         'bot_probe' => 'pelanggan terus bertanya soal sistem / bot', 'cannot_answer' => 'pelanggan bertanya hal yang tidak bisa dijawab bot',
         'order_change' => 'pelanggan minta perubahan untuk pesanan yang sudah dibuat',
+        'ai_cap' => 'batas pemakaian AI untuk pesanan ini sudah tercapai',
+        'auto_pause' => 'lebih dari 3 kali diteruskan ke admin untuk pesanan ini',
+        'admin_stop' => 'dihentikan admin (#stop)',
     ];
+
+    /** After-order mode: the bot pauses in the chat after more hand-overs than this for one order */
+    public const FOLLOWUP_MAX_HANDOVERS = 3;
+
+    /** After an admin reply from the WhatsApp Business app the bot stays quiet this long */
+    public const ADMIN_QUIET_MINUTES = 10;
+
+    /** Words that make a "where is my order?" message more than a status question (the model reads it) */
+    private const CHANGE_WORDS = ['tambah', 'nambah', 'ganti', 'ubah', 'batal', 'cancel', 'kurang', 'kurangi', 'jadi', 'besok', 'lusa',
+                                  'alamat', 'pindah', 'gak', 'ga', 'nggak', 'tidak', 'jangan', 'sekalian'];
 
     // State of one processing run
     private bool $heard = false;    // the customer said something
@@ -255,7 +275,11 @@ class IntakeEngine
             $nudge = (bool) $intake->reply_nudge;
             $intake->update(['reply_due_at' => null, 'reply_nudge' => false]);
             if ($intake->status === 'handed_over' && $intake->handover_reason === 'order_change') {
-                $this->orderChangeReply($intake);
+                $this->orderChangeReply($intake); // a change request from before after-order mode
+                return;
+            }
+            if ($intake->status === 'completed') {
+                $this->followUp($intake);
                 return;
             }
             $this->run($intakeId, $nudge);
@@ -384,7 +408,7 @@ class IntakeEngine
         if ($intake->status === 'payment_review' || ($intake->status === 'awaiting_payment' && $intake->payment_method === 'gateway')) {
             if (Pleasantries::needsReply('text', $text) && !Openers::only($text)) {
                 // The total is being paid or checked: no automatic change; the admin answers
-                $this->handover($intake, 'order_change', $this->replies($intake)->cannotAnswer(), '"' . Str::limit($text, 300) . '"');
+                $this->handover($intake, 'order_change', $this->replies($intake)->changeReceived(), '"' . Str::limit($text, 300) . '"');
             }
             return;
         }
@@ -575,7 +599,7 @@ class IntakeEngine
         }
         // Too vague to trust: ask for the pin instead
         $intake->update(['latitude' => null, 'longitude' => null, 'location_source' => null, 'location_confirmed_at' => null, 'pending_question' => 'location']);
-        $this->send->locationRequest($intake, $this->withPrefix($this->replies($intake)->vagueAddress()));
+        $this->send->locationRequest($intake, $this->withPrefix($this->withBreakdown($intake, $this->replies($intake)->vagueAddress())));
         $this->asked = 'location';
     }
 
@@ -593,11 +617,14 @@ class IntakeEngine
         ]);
         $r = $this->replies($intake);
         if ($source === 'geocoded') {
+            if ($breakdown = $this->breakdown($intake)) {
+                $this->say($intake, $breakdown);
+            }
             $this->said = true;
             $this->send->pin($intake, $lat, $lng, (string) $label);
             $this->buttons($intake, $r->confirmPin(), ['loc:yes' => 'Sesuai', 'loc:no' => 'Bukan, kirim lokasi']);
         } else {
-            $this->buttons($intake, $r->confirmShared((string) $label), ['loc:yes' => 'Benar', 'loc:no' => 'Bukan']);
+            $this->buttons($intake, $this->withBreakdown($intake, $r->confirmShared((string) $label)), ['loc:yes' => 'Benar', 'loc:no' => 'Bukan']);
         }
         $this->asked = 'location_confirm';
     }
@@ -632,7 +659,7 @@ class IntakeEngine
                     $this->confirmLocation($intake);
                 } else {
                     $intake->update(['latitude' => null, 'longitude' => null, 'location_source' => null, 'pending_question' => 'location']);
-                    $this->send->locationRequest($intake, $this->withPrefix($r->askLocation()));
+                    $this->send->locationRequest($intake, $this->withPrefix($this->withBreakdown($intake, $r->askLocation())));
                     $this->asked = 'location';
                     $this->changed = true;
                 }
@@ -794,10 +821,17 @@ class IntakeEngine
                 return 'quantity';
             }
         }
-        if (!$intake->location_confirmed_at) {
-            if ($intake->latitude !== null && $intake->pending_question === 'location_confirm') {
-                return 'location_confirm';
+        // A location the customer already sent is confirmed first; otherwise every price is known
+        // before the address is asked, so the customer sees the total first
+        if (!$intake->location_confirmed_at && $intake->latitude !== null && $intake->pending_question === 'location_confirm') {
+            return 'location_confirm';
+        }
+        foreach ($items as $it) {
+            if ($it['unit_price'] === null) {
+                return 'price';
             }
+        }
+        if (!$intake->location_confirmed_at) {
             $customer = $this->customer($intake);
             if ($customer?->default_latitude && $customer->default_address && ($intake->retries['saved_offer'] ?? null) !== 'declined') {
                 return 'saved_address';
@@ -813,11 +847,6 @@ class IntakeEngine
         }
         if (!$intake->customer_id && !$intake->customer_name) {
             return 'name';
-        }
-        foreach ($items as $it) {
-            if ($it['unit_price'] === null) {
-                return 'price';
-            }
         }
         if (!$intake->payment_method) {
             $methods = TenantWaSetting::forMerchant((int) $intake->merchant_id)->intakePaymentMethods();
@@ -852,11 +881,12 @@ class IntakeEngine
             case 'location_confirm':
                 $this->buttons($intake, $r->confirmShared((string) $intake->address), ['loc:yes' => 'Benar', 'loc:no' => 'Bukan']);
                 break;
-            case 'saved_address':
-                $this->buttons($intake, $r->askSavedAddress((string) $this->customer($intake)->default_address), ['saved:yes' => 'Ya, alamat ini', 'saved:no' => 'Alamat lain']);
+            case 'saved_address': // the prices first, the usual-address buttons in the same message
+                $this->buttons($intake, $this->withBreakdown($intake, $r->askSavedAddress((string) $this->customer($intake)->default_address)),
+                    ['saved:yes' => 'Ya, alamat ini', 'saved:no' => 'Alamat lain']);
                 break;
             case 'location':
-                $this->send->locationRequest($intake, $this->withPrefix($r->askLocation()));
+                $this->send->locationRequest($intake, $this->withPrefix($this->withBreakdown($intake, $r->askLocation())));
                 break;
             case 'address_detail':
                 $intake->update(['retries' => ['detail_asked' => 1] + ($intake->retries ?? [])]); // asked once
@@ -917,13 +947,8 @@ class IntakeEngine
         if (!$intake->delivery_date) {
             $intake->update(['delivery_date' => IntakeSchedule::nextDeliveryDay((int) $intake->merchant_id, $tz)->toDateString()]);
         }
-        $lines = [];
-        $total = 0.0;
-        foreach ($intake->items as $it) {
-            $line = round((float) $it['unit_price'] * (float) $it['quantity'], 2);
-            $total += $line;
-            $lines[] = "• {$it['name']} × " . self::qty((float) $it['quantity']) . ' — ' . IntakeReplies::rupiah($line);
-        }
+        [$lines, $total] = $this->priceLines($intake);
+        $lines = array_map(fn ($l) => "• {$l}", $lines);
         $intake->update(['total' => $total, 'status' => 'awaiting_confirmation', 'pending_question' => 'confirm']);
         $r = $this->replies($intake);
         $this->buttons($intake, $r->summary(
@@ -931,6 +956,45 @@ class IntakeEngine
             IntakeReplies::PAYMENT_LABELS[$intake->payment_method ?? 'cod'], $intake->notes,
             $intake->customer_id ? null : $intake->customer_name,
         ), ['confirm:yes' => 'Ya, pesan', 'confirm:no' => 'Ubah']);
+    }
+
+    /** "Name × qty — Rp line" for every item, and the total */
+    private function priceLines(WaIntake $intake): array
+    {
+        $lines = [];
+        $total = 0.0;
+        foreach ($intake->items ?? [] as $it) {
+            $line = round((float) $it['unit_price'] * (float) $it['quantity'], 2);
+            $total += $line;
+            $lines[] = "{$it['name']} × " . self::qty((float) $it['quantity']) . ' — ' . IntakeReplies::rupiah($line);
+        }
+        return [$lines, $total];
+    }
+
+    /**
+     * The prices and the total, once before the address is asked (again when the items change);
+     * null when every item is not priced yet, the address is settled, or it was shown already.
+     */
+    private function breakdown(WaIntake $intake): ?string
+    {
+        $items = $intake->items ?? [];
+        if (!$items || $intake->location_confirmed_at
+            || collect($items)->contains(fn ($it) => $it['quantity'] === null || $it['unit_price'] === null)) {
+            return null;
+        }
+        [$lines, $total] = $this->priceLines($intake);
+        $key = md5(json_encode([$lines, $total]));
+        if ((($intake->retries ?? [])['breakdown'] ?? null) === $key) {
+            return null;
+        }
+        $intake->update(['retries' => ['breakdown' => $key] + ($intake->retries ?? [])]);
+        return $this->replies($intake)->breakdown(count($lines) > 1 ? array_map(fn ($l) => "• {$l}", $lines) : $lines, $total);
+    }
+
+    private function withBreakdown(WaIntake $intake, string $text): string
+    {
+        $breakdown = $this->breakdown($intake);
+        return $breakdown ? "{$breakdown}\n\n{$text}" : $text;
     }
 
     // ───────────────────────────── Closing ─────────────────────────────
@@ -1087,60 +1151,215 @@ class IntakeEngine
         return self::HANDOVER_REASONS[$reason] ?? ($reason ?? '-');
     }
 
-    // ───────────────────────────── Changes to an order already made ─────────────────────────────
+    // ───────────────────────────── After the order ─────────────────────────────
 
     /**
-     * A customer writes after their chat order was created and it is not delivered yet (e.g.
-     * "kalau belum diantar besok aja, telurnya tambah 1kg"). The order is never changed by the
-     * bot: the admins are alerted at once with the request and the order, and the customer is
-     * told the admin will answer (after the natural delay, unless the admin replied meanwhile).
-     * Returns true when the message was taken this way.
+     * After-order mode: the bot stays with the customer until their chat order is delivered,
+     * failed or cancelled. Returns the chat order when it takes this message (answered after the
+     * natural delay); null when the usual flow handles it: no such order, another chat order in
+     * progress or with the admin, the bot paused or quiet while the admin replies, or the order
+     * finished (a "sudah sampai?" within six hours of delivery is still answered).
      */
-    public function orderChange(WaConversation $conversation, WaMessage $message): bool
+    public function followUpTake(WaConversation $conversation, WaMessage $message): ?WaIntake
     {
         $settings = TenantWaSetting::forMerchant((int) $conversation->merchant_id);
-        if (!$settings->intakes() || !Pleasantries::needsReply((string) $message->type, $message->body)
-            || ($message->type === 'text' && Openers::only((string) $message->body)) || WaIntake::openFor($conversation->id)) {
-            return false;
+        if (!$settings->intakes() || $message->type !== 'text') {
+            return null;
         }
-        $recent = WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)
-            ->where('status', 'completed')->whereNotNull('order_id')->where('completed_at', '>=', now()->subDays(3))->latest('id')->first();
-        $order = $recent ? DeliveryOrder::withoutGlobalScope(MerchantScope::class)->find($recent->order_id) : null;
-        if (!$order || !in_array($order->status, ['pending', 'assigned', 'in_progress'], true)) {
-            return false;
+        $intake = $this->followUpIntake($conversation->id);
+        if (!$intake || $intake->followupPaused()) {
+            return null;
         }
-
-        // Several messages in a row: one alert and one answer
-        $pending = WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)
-            ->where('status', 'handed_over')->where('handover_reason', 'order_change')->where('order_id', $order->id)
-            ->where('created_at', '>=', now()->subMinutes(30))->latest('id')->first();
-        if ($pending) {
-            $message->update(['wa_intake_id' => $pending->id, 'order_id' => $order->id]);
-            if ($pending->reply_due_at) {
-                $this->scheduler->customerWrote($pending, $message);
-            }
-            return true;
+        $order = DeliveryOrder::withoutGlobalScope(MerchantScope::class)->find($intake->order_id);
+        $mode = self::followUpMode($order);
+        if ($mode === null || ($mode === 'delivered' && !$this->isStatusQuestion((string) $message->body, $settings))) {
+            return null;
         }
-
-        $intake = WaIntake::create([
-            'ulid' => (string) Str::ulid(), 'merchant_id' => $conversation->merchant_id, 'wa_account_id' => $conversation->wa_account_id,
-            'wa_conversation_id' => $conversation->id, 'customer_id' => $recent->customer_id, 'order_id' => $order->id, 'wa_id' => $conversation->wa_id,
-            'status' => 'handed_over', 'started_by' => 'order_change', 'handover_reason' => 'order_change',
-            'customer_name' => $recent->customer_name, 'salutation' => $recent->salutation ?: 'kak', 'items' => [], 'retries' => [],
-            'last_processed_message_id' => $message->id, 'last_customer_message_at' => $message->created_at,
-        ]);
         $message->update(['wa_intake_id' => $intake->id, 'order_id' => $order->id]);
-        $phone = PhoneNumber::display($intake->wa_id);
-        $this->alerts->send((int) $intake->merchant_id, 'intake_change', 'Permintaan perubahan pesanan',
-            ($intake->customer_name ? "{$intake->customer_name} ({$phone})" : $phone) . " menulis soal pesanan {$order->order_number} ({$order->status}): \""
-            . Str::limit((string) $message->body, 300) . '". Bot tidak mengubah pesanan; mohon dibalas langsung.',
-            config('whatsapp.dashboard_url') . '/orders?search=' . rawurlencode((string) $order->order_number),
-            ['order_id' => $order->id, 'source_message_id' => $message->id]);
         $this->scheduler->customerWrote($intake, $message);
-        return true;
+        return $intake;
     }
 
-    /** The delayed answer to a change request: the admin will reply (skipped when the admin already did) */
+    /** The chat's latest chat order that was made (in the last 14 days), when no other is in progress or with the admin */
+    private function followUpIntake(int $conversationId): ?WaIntake
+    {
+        if (WaIntake::activeFor($conversationId)) {
+            return null;
+        }
+        return WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversationId)
+            ->where('status', 'completed')->whereNotNull('order_id')->where('completed_at', '>=', now()->subDays(14))->latest('id')->first();
+    }
+
+    /** "active" until the order is finished, "delivered" for six hours after delivery (status questions only), else null */
+    public static function followUpMode(?DeliveryOrder $order): ?string
+    {
+        if (!$order) {
+            return null;
+        }
+        if (in_array($order->status, WaIntake::FOLLOWUP_ORDER_STATUSES, true)) {
+            return 'active';
+        }
+        $deliveredAt = $order->delivered_at ?? $order->updated_at;
+        return $order->status === 'delivered' && $deliveredAt && Carbon::parse($deliveredAt)->gt(now()->subHours(6)) ? 'delivered' : null;
+    }
+
+    /** Only asks where the order is (short, no numbers, nothing to change): answered without the model */
+    private function isStatusQuestion(string $text, TenantWaSetting $settings): bool
+    {
+        $words = preg_split('/[^\p{L}\p{N}]+/u', mb_strtolower($text), -1, PREG_SPLIT_NO_EMPTY);
+        if (!$words || count($words) > 12 || preg_match('/\d/', $text) || array_intersect($words, self::CHANGE_WORDS)) {
+            return false;
+        }
+        return TrackingKeywords::matches($text, array_merge($settings->keywords(), TrackingKeywords::STATUS));
+    }
+
+    /**
+     * The delayed answer after an order. Rules first: thanks and acknowledgements get nothing,
+     * "sudah sampai mana?" gets the order's status, "halo kak mau pesan" starts a new chat order.
+     * The model reads the rest (at most intake_followup_ai_cap times per order): a change request
+     * is passed to the admin, a question the bot cannot answer too, both with an alert; anything
+     * else waits for the admin like any unanswered message.
+     */
+    private function followUp(WaIntake $intake): void
+    {
+        $this->fresh();
+        $settings = TenantWaSetting::forMerchant((int) $intake->merchant_id);
+        $quietUntil = $intake->followup_quiet_until;
+        $messages = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $intake->wa_conversation_id)
+            ->where('direction', 'inbound')->where('id', '>', (int) $intake->last_processed_message_id)
+            ->when($quietUntil, fn ($q) => $q->where('created_at', '>', $quietUntil)) // what came while the admin replied is theirs
+            ->orderBy('id')->get();
+        if ($messages->isEmpty()) {
+            return;
+        }
+        WaMessage::withoutGlobalScope(MerchantScope::class)->whereIn('id', $messages->pluck('id'))->update(['wa_intake_id' => $intake->id]);
+        $intake->update(['last_processed_message_id' => $messages->max('id'), 'last_customer_message_at' => $messages->last()->created_at]);
+        $revoked = $messages->map(fn (WaMessage $m) => $m->revokedWamid())->filter()->values()->all();
+        $texts = $messages->filter(fn (WaMessage $m) => $m->type === 'text' && !($m->wamid && in_array($m->wamid, $revoked, true)))->values();
+        $order = DeliveryOrder::withoutGlobalScope(MerchantScope::class)->find($intake->order_id);
+        $mode = self::followUpMode($order);
+        if ($texts->isEmpty() || !$settings->intakes() || $intake->followupPaused()) {
+            return;
+        }
+        $text = trim($texts->pluck('body')->implode("\n"));
+        if ($texts->every(fn (WaMessage $m) => !Pleasantries::needsReply('text', $m->body))) {
+            return; // "baik kak", "oke", "makasih": no reply, no alert
+        }
+        if ($mode !== null && $this->isStatusQuestion($text, $settings)) {
+            $this->orderStatus($intake, $order, $texts->last());
+            return;
+        }
+        if ($mode !== 'active') {
+            $this->toAdmin($intake, $texts->last()); // the order is finished: the usual unanswered-message flow
+            return;
+        }
+        if (Openers::only($text)) {
+            $this->newOrder($intake, $texts->first());
+            return;
+        }
+
+        // The model reads the rest, within the order's limit
+        $r = $this->replies($intake);
+        $cap = max(1, (int) ($settings->intake_followup_ai_cap ?? 10));
+        if ($intake->followup_ai_calls >= $cap || $this->overBudget((int) $intake->merchant_id)) {
+            $this->followUpHandover($intake, $order, $intake->followup_ai_calls >= $cap ? 'ai_cap' : 'budget', $r->handover(), $text);
+            return;
+        }
+        $intake->update(['followup_ai_calls' => $intake->followup_ai_calls + 1]);
+        $this->firstNew = (int) $texts->min('id');
+        [$provider, $model] = $this->ai->name();
+        try {
+            $x = $this->ai->extract($this->input((int) $intake->merchant_id, $intake, $this->history($intake), [$text]));
+        } catch (AiException $e) {
+            Log::warning('[WA INTAKE] AI failed after the order', ['intake_id' => $intake->id, 'error' => $e->getMessage()]);
+            $this->logUsage((int) $intake->merchant_id, $intake, $e->usage, $provider, $model, 'followup', $e->getMessage());
+            $this->followUpHandover($intake, $order, 'ai_error', $r->handover(), $text);
+            return;
+        }
+        $this->logUsage((int) $intake->merchant_id, $intake, $x->usage, $provider, $model, 'followup');
+
+        if ($x->intent === 'tracking') {
+            $this->orderStatus($intake, $order, $texts->last());
+        } elseif ($x->wantsHuman) {
+            $this->followUpHandover($intake, $order, 'customer_asked', $r->handover(), $text);
+        } elseif ($x->intent === 'cancel' || $this->hasOrderDetails($x) || ($x->notes && in_array($x->intent, ['order', 'reject'], true))) {
+            $this->followUpHandover($intake, $order, 'order_change', $r->changeReceived(), $text); // the order is never changed by the bot
+        } elseif ($x->intent === 'order') {
+            $this->newOrder($intake, $texts->first()); // "mau order lagi dong": a new chat order
+        } elseif ($x->asksIfBot) {
+            $this->say($intake, $r->botDisclosure());
+        } elseif ($x->intent === 'question' && $x->shopMustAnswer) {
+            $this->followUpHandover($intake, $order, 'cannot_answer', $r->cannotAnswer(), $text);
+        } else {
+            $this->toAdmin($intake, $texts->last());
+        }
+    }
+
+    /** "Where is my order?": being prepared, the tracking link while on the way, or when it was delivered */
+    private function orderStatus(WaIntake $intake, DeliveryOrder $order, WaMessage $question): void
+    {
+        $r = $this->replies($intake);
+        if ($order->status === 'pending') {
+            $this->say($intake, $r->stillProcessing());
+            return;
+        }
+        if ($order->status === 'delivered') {
+            $at = $order->delivered_at ? Carbon::parse($order->delivered_at)->setTimezone($this->tz($intake))->format('H:i') : null;
+            $this->say($intake, $r->delivered((string) $order->order_number, $at));
+            return;
+        }
+        $account = WaAccount::withoutGlobalScope(MerchantScope::class)->find($intake->wa_account_id);
+        $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
+        $sent = $account && $conversation ? app(TrackingAutoReply::class)->linkFor($account, $conversation, $order, $question) : null;
+        if (!$sent) {
+            $this->say($intake, $r->onTheWay()); // tracking off, or the link went out minutes ago
+        }
+    }
+
+    /** A change request or a question for the admin: the reply, an alert, and the pause after too many */
+    private function followUpHandover(WaIntake $intake, DeliveryOrder $order, string $reason, string $reply, string $text): void
+    {
+        $this->say($intake, $reply);
+        $count = $intake->followup_handovers + 1;
+        $pause = $count > self::FOLLOWUP_MAX_HANDOVERS;
+        $intake->update(['followup_handovers' => $count]
+            + ($pause ? ['followup_paused_at' => now(), 'followup_pause_reason' => 'auto_pause', 'reply_due_at' => null] : []));
+        $change = $reason === 'order_change';
+        $name = $intake->customer_name ?: WaConversation::withoutGlobalScope(MerchantScope::class)->whereKey($intake->wa_conversation_id)->value('profile_name');
+        $phone = PhoneNumber::display($intake->wa_id);
+        $this->alerts->send((int) $intake->merchant_id, $pause ? 'intake_handover' : ($change ? 'intake_change' : 'intake_handover'),
+            $pause ? 'Bot dijeda otomatis' : ($change ? 'Permintaan perubahan pesanan' : 'Chat pesanan perlu dibantu admin'),
+            ($name ? "{$name} ({$phone})" : $phone) . " menulis soal pesanan {$order->order_number} ({$order->status}): \"" . Str::limit($text, 300) . '". '
+            . ($change ? 'Bot tidak mengubah pesanan; mohon dikonfirmasi.' : ucfirst(self::reasonText($reason)) . '; mohon dibalas langsung.')
+            . ($pause ? ' Bot dijeda otomatis, mohon cek percakapan (lanjutkan dengan "Resume bot").' : ''),
+            config('whatsapp.dashboard_url') . ($pause ? '/chat-orders?intake=' . $intake->ulid : '/orders?search=' . rawurlencode((string) $order->order_number)),
+            ['order_id' => $order->id]);
+    }
+
+    /** Nothing for the bot to say: the message waits for the admin like any unanswered one */
+    private function toAdmin(WaIntake $intake, WaMessage $message): void
+    {
+        $account = WaAccount::withoutGlobalScope(MerchantScope::class)->find($intake->wa_account_id);
+        $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
+        if ($account && $conversation) {
+            app(UnansweredWatcher::class)->received($account, $conversation, $message);
+        }
+    }
+
+    /** "Halo kak mau pesan" after an order: a new chat order from that message */
+    private function newOrder(WaIntake $intake, WaMessage $first): void
+    {
+        $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
+        try {
+            $new = $this->start($conversation, 'followup', null, $first->id);
+        } catch (IntakeException) {
+            $this->toAdmin($intake, $first);
+            return;
+        }
+        $this->run($new->id, true);
+    }
+
+    /** The delayed answer to a change request made before after-order mode: the admin will confirm (skipped when the admin already replied) */
     private function orderChangeReply(WaIntake $intake): void
     {
         $this->fresh();
@@ -1149,7 +1368,7 @@ class IntakeEngine
             ->where('event', 'app_reply')->where('id', '>', (int) $first)->exists();
         $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
         if (!$adminReplied && $conversation?->windowOpen() && TenantWaSetting::forMerchant((int) $intake->merchant_id)->intakes()) {
-            $this->say($intake, $this->replies($intake)->cannotAnswer());
+            $this->say($intake, $this->replies($intake)->changeReceived());
         }
     }
 
@@ -1157,7 +1376,9 @@ class IntakeEngine
 
     /**
      * A reply the admin sent from the WhatsApp Business app: "#order" (inside a sentence) starts an
-     * intake, "#bot" resumes a paused one, "#stop" cancels it; any other reply pauses the bot.
+     * intake, "#bot" resumes a paused one, "#stop" cancels it (after the order: pauses the bot in
+     * the chat); any other reply pauses a chat order being taken, and after an order keeps the bot
+     * quiet in the chat for 10 minutes.
      */
     public function appReply(WaConversation $conversation, WaMessage $echo): ?int
     {
@@ -1167,11 +1388,14 @@ class IntakeEngine
         }
         $this->fresh();
         $intake = WaIntake::activeFor($conversation->id);
+        $followUp = $intake ? null : $this->followUpIntake($conversation->id);
         $command = preg_match('/#(order|pesan|pesanan|bot|stop)\b/u', mb_strtolower((string) $echo->body), $m) ? $m[1] : null;
 
         if ($command === 'stop') {
             if ($intake) {
                 $this->cancel($intake, false);
+            } elseif ($followUp) {
+                $followUp->update(['followup_paused_at' => now(), 'followup_pause_reason' => 'admin_stop', 'reply_due_at' => null]);
             }
             return null;
         }
@@ -1179,9 +1403,8 @@ class IntakeEngine
             if ($intake?->isOpen()) {
                 return null; // already running
             }
-            if ($command === 'bot' && $intake?->status === 'handed_over' && $intake->handover_reason !== 'order_change') {
-                $this->reopen($intake);
-                return $intake->id;
+            if ($command === 'bot' && ($intake?->status === 'handed_over' || $followUp?->followupPaused())) {
+                return $this->reopenAny($intake ?? $followUp)->id;
             }
             try {
                 return $this->start($conversation, 'admin_command')->id;
@@ -1192,21 +1415,55 @@ class IntakeEngine
         }
         if ($intake?->isOpen()) {
             $this->handover($intake, 'admin_replied', false); // the admin is talking to this customer
+        } elseif ($followUp && !$followUp->followup_paused_at) {
+            // After the order: the admin's reply answers the customer; the bot keeps quiet meanwhile
+            $followUp->update(['followup_quiet_until' => now()->addMinutes(self::ADMIN_QUIET_MINUTES), 'reply_due_at' => null]);
         }
         return null;
     }
 
-    /** "Resume bot" from Hontal, for a handed-over intake */
-    public function resume(WaIntake $intake): void
+    /**
+     * "Resume bot" from Hontal, for any paused state: a chat order with the admin, the bot paused
+     * or quiet after an order, or a change request from before after-order mode. Returns the chat
+     * order the bot now answers in (to nudge).
+     */
+    public function resume(WaIntake $intake): WaIntake
     {
-        if ($intake->status !== 'handed_over' || $intake->handover_reason === 'order_change') {
-            throw new IntakeException('Only a paused chat order can be resumed.');
+        if ($intake->status !== 'handed_over' && !($intake->status === 'completed' && $intake->followupPaused())) {
+            throw new IntakeException('The bot is not paused in this chat.');
         }
         $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
         if (!$conversation?->windowOpen()) {
             throw new IntakeException('The customer has not written in the last 24 hours, so the bot cannot message them.');
         }
+        return $this->reopenAny($intake);
+    }
+
+    private function reopenAny(WaIntake $intake): WaIntake
+    {
+        if ($intake->status === 'handed_over' && $intake->handover_reason === 'order_change') {
+            // A change request from before after-order mode: closed; the bot follows the order up again
+            $intake->update(['status' => 'cancelled', 'closed_at' => now(), 'reply_due_at' => null]);
+            $followUp = $this->followUpIntake($intake->wa_conversation_id);
+            if ($followUp) {
+                $this->reopenFollowUp($followUp);
+                return $followUp;
+            }
+            return $intake;
+        }
+        if ($intake->status === 'completed') {
+            $this->reopenFollowUp($intake);
+            return $intake;
+        }
         $this->reopen($intake);
+        return $intake;
+    }
+
+    /** After-order mode again; what the admin answered or marked handled meanwhile is not read */
+    private function reopenFollowUp(WaIntake $intake): void
+    {
+        $intake->update(['followup_paused_at' => null, 'followup_pause_reason' => null, 'followup_quiet_until' => null, 'followup_handovers' => 0,
+                         'last_processed_message_id' => max((int) $intake->last_processed_message_id, $this->answeredUpTo($intake))]);
     }
 
     /**
@@ -1216,20 +1473,25 @@ class IntakeEngine
      */
     private function reopen(WaIntake $intake): void
     {
-        $last = (int) $intake->last_processed_message_id;
-        $messages = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $intake->wa_conversation_id)->where('id', '>', $last);
-        // The admin's last real answer: a reply from Hontal or the WhatsApp app, not just "#bot"
+        $intake->update([
+            'status' => 'collecting', 'handover_reason' => null,
+            'retries' => array_intersect_key($intake->retries ?? [], ['saved_offer' => 1, 'breakdown' => 1]),
+            'last_processed_message_id' => max((int) $intake->last_processed_message_id, $this->answeredUpTo($intake)),
+        ]);
+    }
+
+    /** The customer's last message the admin answered (a real reply from Hontal or the WhatsApp app, not just "#bot") or marked handled */
+    private function answeredUpTo(WaIntake $intake): int
+    {
+        $messages = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $intake->wa_conversation_id)
+            ->where('id', '>', (int) $intake->last_processed_message_id);
         $answered = (clone $messages)->where('direction', 'outbound')->whereIn('event', ['reply', 'app_reply'])->orderByDesc('id')->get(['id', 'body'])
             ->first(fn (WaMessage $m) => trim((string) preg_replace('/#(order|pesan|pesanan|bot|stop)\b/iu', '', (string) $m->body)) !== '');
         $handled = WaConversation::withoutGlobalScope(MerchantScope::class)->whereKey($intake->wa_conversation_id)->value('handled_at');
-        $skip = max(
+        return max(
             $answered ? (int) (clone $messages)->where('direction', 'inbound')->where('id', '<', $answered->id)->max('id') : 0,
             $handled ? (int) (clone $messages)->where('direction', 'inbound')->where('created_at', '<=', $handled)->max('id') : 0,
         );
-        $intake->update([
-            'status' => 'collecting', 'handover_reason' => null, 'retries' => array_intersect_key($intake->retries ?? [], ['saved_offer' => 1]),
-            'last_processed_message_id' => max($last, $skip),
-        ]);
     }
 
     public function cancelByAdmin(WaIntake $intake): void

@@ -8,7 +8,8 @@ use App\Models\WaIntake;
 /**
  * Everything the bot says, in casual Indonesian. Fixed texts: the AI never writes to the
  * customer. "kak" by default, or "Bu"/"Pak" once the customer asks for it. The greeting, the
- * answer to "is this a bot?" and the hand-over text can be edited per merchant.
+ * answer to "is this a bot?", the hand-over text and the reply to a change request can be edited
+ * per merchant.
  */
 class IntakeReplies
 {
@@ -19,6 +20,8 @@ class IntakeReplies
     public const DEFAULT_BOT_REPLY = 'Iya kak, kami sistem otomatis yang bantu toko {shop} mencatat pesanan 😊 Tapi admin toko standby kalau kakak mau pesan langsung ke admin.';
 
     public const DEFAULT_CANNOT_ANSWER = 'Untuk itu kami belum bisa jawab kak, sudah kami sampaikan ke admin ya. Admin sebentar lagi akan membalas kakak langsung 😊';
+
+    public const DEFAULT_CHANGE_REPLY = 'Baik kak, permintaannya sudah kami sampaikan ke admin ya, admin akan konfirmasi sebentar lagi 😊';
 
     public function __construct(private readonly WaIntake $intake, private readonly string $shop, private readonly ?TenantWaSetting $settings = null) {}
 
@@ -57,7 +60,13 @@ class IntakeReplies
 
     public function askLocation(): string
     {
-        return "Boleh kirim lokasi pengantarannya {$this->s()}? Tekan tombol di bawah untuk kirim lokasi (sharelock), atau ketik alamat lengkapnya 🙏";
+        return "Mau dikirim ke alamat mana {$this->s()}? Tekan tombol di bawah untuk kirim lokasi (sharelock), atau ketik alamat lengkapnya 🙏";
+    }
+
+    /** The prices and the total, sent before the address is asked */
+    public function breakdown(array $lines, float $total): string
+    {
+        return implode("\n", $lines) . "\nTotal " . self::rupiah($total) . " ya {$this->s()}.";
     }
 
     public function vagueAddress(): string
@@ -162,6 +171,30 @@ class IntakeReplies
     public function cannotAnswer(): string
     {
         return $this->own($this->settings?->intake_cannot_answer, self::DEFAULT_CANNOT_ANSWER);
+    }
+
+    /** A change to an order already made: the admin confirms (editable per merchant) */
+    public function changeReceived(): string
+    {
+        return $this->own($this->settings?->intake_change_reply, self::DEFAULT_CHANGE_REPLY);
+    }
+
+    /** "Where is my order?" while no driver has it yet */
+    public function stillProcessing(): string
+    {
+        return "Pesanannya masih diproses ya {$this->s()}, nanti kami kabari saat driver sudah berangkat 😊";
+    }
+
+    /** "Where is my order?" while it is on the way and there is no tracking link to send */
+    public function onTheWay(): string
+    {
+        return "Pesanannya sedang dalam pengantaran ya {$this->s()}, mohon ditunggu 😊";
+    }
+
+    /** "Where is my order?" after it was delivered */
+    public function delivered(string $orderNumber, ?string $time): string
+    {
+        return "Pesanan {$orderNumber} sudah diantar" . ($time ? " pukul {$time}" : '') . " ya {$this->s()}. Terima kasih 🙏";
     }
 
     public function voiceNote(): string

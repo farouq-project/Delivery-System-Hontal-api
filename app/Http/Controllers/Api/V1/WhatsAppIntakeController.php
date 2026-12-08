@@ -44,6 +44,13 @@ class WhatsAppIntakeController extends Controller
             ->when($status === 'active', fn ($q) => $q->whereNotIn('status', WaIntake::CLOSED))
             ->when($status === 'closed', fn ($q) => $q->whereIn('status', WaIntake::CLOSED))
             ->orderByDesc('updated_at')->limit(100)->get();
+        if ($status === 'active') { // chat orders whose order is not finished: the bot still follows them up
+            $followUps = WaIntake::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->where('status', 'completed')
+                ->whereNotNull('order_id')->where('completed_at', '>=', now()->subDays(14))->orderByDesc('updated_at')->limit(100)->get();
+            $open = DeliveryOrder::withoutGlobalScope(MerchantScope::class)->whereIn('id', $followUps->pluck('order_id'))
+                ->whereIn('status', WaIntake::FOLLOWUP_ORDER_STATUSES)->pluck('id')->flip();
+            $intakes = $intakes->concat($followUps->filter(fn (WaIntake $i) => isset($open[$i->order_id])))->sortByDesc('updated_at')->values();
+        }
 
         return response()->json(['data' => [
             'intakes'  => $intakes->map(fn ($i) => $this->row($i))->values(),
@@ -79,9 +86,9 @@ class WhatsAppIntakeController extends Controller
         $customers = Customer::withoutGlobalScope(MerchantScope::class)->whereIn('id', $chats->pluck('customer_id')->filter())->pluck('customer_name', 'id');
         $intakes = WaIntake::withoutGlobalScope(MerchantScope::class)->whereIn('wa_conversation_id', $chats->pluck('id'))
             ->whereNotIn('status', WaIntake::CLOSED)->get()->keyBy('wa_conversation_id');
-        // The last few messages of each chat (customer, bot and admin), newest last; reactions and edits left out
+        // The last few messages of each chat (customer, bot, admin and order notifications), newest last; reactions and edits left out
         $recent = WaMessage::withoutGlobalScope(MerchantScope::class)->whereIn('wa_conversation_id', $chats->pluck('id'))
-            ->where(fn ($q) => $q->where('direction', 'inbound')->orWhereIn('event', ['intake_bot', 'app_reply', 'reply', 'auto_reply']))
+            ->where(fn ($q) => $q->where('direction', 'inbound')->orWhereIn('event', ['intake_bot', 'app_reply', 'reply', 'auto_reply', ...TenantWaSetting::EVENTS]))
             ->where(fn ($q) => $q->whereNotIn('type', WaMessage::NON_CONTENT_TYPES)->orWhere('type', 'revoke'))
             ->where('created_at', '>=', now()->subDays(3))->orderByDesc('id')->limit(600)->get()
             ->groupBy('wa_conversation_id')->map(fn ($rows) => $rows->take(3)->reverse()->values());
@@ -93,7 +100,7 @@ class WhatsAppIntakeController extends Controller
                 'last_message' => ($recent[$c->id] ?? collect())->where('direction', 'inbound')->last()?->displayText(),
                 'messages' => ($recent[$c->id] ?? collect())->map(fn (WaMessage $m) => self::chatRow($m))->values(),
                 // Waiting for a reply since: the unanswered stretch, or the customer's last message (a deleted one does not count)
-                'waiting_since' => $c->waitingSince(($recent[$c->id] ?? collect())->filter(fn (WaMessage $m) => $m->isContent())->last()),
+                'waiting_since' => $c->waitingSince($recent[$c->id] ?? collect()),
                 'handled_at' => $c->handled_at,
                 'intake' => isset($intakes[$c->id]) ? ['id' => $intakes[$c->id]->ulid, 'status' => $intakes[$c->id]->status] : null,
             ])->values(),
@@ -154,12 +161,16 @@ class WhatsAppIntakeController extends Controller
         return $this->act(fn () => $this->engine->markPaid($i, $request->user()), $i);
     }
 
+    /** "Resume bot": any paused state (a chat order with the admin, or the bot paused or quiet after an order) */
     public function resume(Request $request, string $intake): JsonResponse
     {
         $i = $this->find($request, $intake);
-        $response = $this->act(fn () => $this->engine->resume($i), $i);
-        if ($response->status() === 200) {
-            app(IntakeScheduler::class)->nudge($i->fresh());
+        $resumed = null;
+        $response = $this->act(function () use ($i, &$resumed) {
+            $resumed = $this->engine->resume($i);
+        }, $i);
+        if ($response->status() === 200 && $resumed) {
+            app(IntakeScheduler::class)->nudge($resumed->fresh()); // reads what is waiting, after the natural delay
         }
         return $response;
     }
@@ -278,6 +289,16 @@ class WhatsAppIntakeController extends Controller
             'payment_method' => $i->payment_method, 'payment_url' => $i->payment_url, 'paid_at' => $i->paid_at,
             'has_proof' => (bool) $i->payment_proof_path, 'proof_message_id' => $i->payment_proof_message_id,
             'order' => $order ? ['id' => $order->id, 'order_number' => $order->order_number, 'status' => $order->status] : null,
+            // After the order: the bot follows up until it is finished
+            'followup' => $i->status === 'completed' && $order ? [
+                'mode' => IntakeEngine::followUpMode(DeliveryOrder::withoutGlobalScope(MerchantScope::class)->find($order->id)),
+                'paused' => (bool) $i->followup_paused_at, 'pause_reason' => $i->followup_pause_reason,
+                'pause_text' => $i->followup_pause_reason ? IntakeEngine::reasonText($i->followup_pause_reason) : null,
+                'quiet_until' => $i->followup_quiet_until?->isFuture() ? $i->followup_quiet_until : null,
+                'handovers' => (int) $i->followup_handovers, 'max_handovers' => IntakeEngine::FOLLOWUP_MAX_HANDOVERS,
+                'ai_calls' => (int) $i->followup_ai_calls, 'ai_cap' => (int) (TenantWaSetting::forMerchant((int) $i->merchant_id)->intake_followup_ai_cap ?? 10),
+            ] : null,
+            'can_resume' => $i->status === 'handed_over' || ($i->status === 'completed' && $i->followupPaused()),
             'ai' => ['calls' => $i->ai_calls, 'input_tokens' => $i->ai_input_tokens, 'cached_tokens' => $i->ai_cached_tokens,
                      'output_tokens' => $i->ai_output_tokens, 'cost_usd' => round((float) $i->ai_cost_usd, 6)],
             'last_customer_message_at' => $i->last_customer_message_at, 'reminded_at' => $i->reminded_at,

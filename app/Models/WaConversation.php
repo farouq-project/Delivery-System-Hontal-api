@@ -3,8 +3,11 @@
 namespace App\Models;
 
 use App\Models\Scopes\MerchantScope;
+use App\Services\WhatsApp\Pleasantries;
+use App\Services\WhatsApp\TrackingKeywords;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 
 class WaConversation extends Model
 {
@@ -65,11 +68,58 @@ class WaConversation extends Model
         $this->update(['unread_count' => 0, 'handled_at' => now()]);
     }
 
-    /** Waiting for a reply since (null when answered or marked handled) */
-    public function waitingSince(?WaMessage $lastMessage): ?Carbon
+    /**
+     * Waiting for a reply since (null when answered or marked handled), from the chat's last few
+     * messages (oldest first). An order notification after the customer's messages answers them
+     * only when they asked where the order is.
+     *
+     * @param Collection<int, WaMessage> $recent
+     */
+    public function waitingSince(Collection $recent): ?Carbon
     {
-        $since = $this->unanswered_since ?? ($lastMessage?->direction === 'inbound' ? $this->last_inbound_at : null);
+        $content = $recent->filter(fn (WaMessage $m) => $m->isContent())->values();
+        $last = $content->last();
+        $since = $this->unanswered_since ?? ($last?->direction === 'inbound' ? $this->last_inbound_at : null);
+        if (!$since && $last && in_array($last->event, TenantWaSetting::EVENTS, true)) {
+            $answered = $content->filter(fn (WaMessage $m) => $m->direction === 'outbound' && !in_array($m->event, TenantWaSetting::EVENTS, true))->keys()->last() ?? -1;
+            $keywords = $this->statusKeywords();
+            $since = $content->filter(fn (WaMessage $m, int $k) => $k > $answered && $m->direction === 'inbound'
+                && Pleasantries::needsReply((string) $m->type, $m->body) && !TrackingKeywords::matches((string) $m->body, $keywords))
+                ->first()?->created_at;
+        }
         return $since && $this->handled_at && $this->handled_at->gte($since) ? null : $since;
+    }
+
+    /**
+     * The "assigned" notification went out: the customer's waiting "sudah sampai mana?" questions
+     * are answered. Their open questions close; the unanswered stretch ends when nothing else in it
+     * needs a reply.
+     */
+    public function resolveStatusQuestions(): void
+    {
+        $keywords = $this->statusKeywords();
+        $isStatus = fn (WaMessage $m) => $m->type === 'text' && TrackingKeywords::matches((string) $m->body, $keywords);
+        $open = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $this->id)->where('direction', 'inbound')
+            ->whereNotNull('attention_reason')->whereNull('resolved_at')->get();
+        $status = $open->filter($isStatus);
+        if ($status->isNotEmpty()) {
+            WaMessage::withoutGlobalScope(MerchantScope::class)->whereIn('id', $status->pluck('id'))->update(['resolved_at' => now(), 'resolved_by' => 'notification']);
+        }
+        $stillOpen = $open->count() > $status->count();
+        $waiting = $this->unanswered_since ? WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $this->id)
+            ->where('direction', 'inbound')->where('created_at', '>=', $this->unanswered_since)->get()
+            ->filter(fn (WaMessage $m) => $m->isContent() && Pleasantries::needsReply((string) $m->type, $m->body)) : collect();
+        if ($this->unanswered_since && $waiting->every($isStatus)) {
+            $this->update(['unanswered_since' => null, 'unanswered_alerted_at' => null] + ($stillOpen ? [] : ['needs_attention' => false]));
+        } elseif (!$stillOpen && $status->isNotEmpty() && !$this->unanswered_since) {
+            $this->update(['needs_attention' => false]);
+        }
+    }
+
+    /** What counts as "where is my order?" for this merchant */
+    private function statusKeywords(): array
+    {
+        return array_values(array_unique(array_merge(TenantWaSetting::forMerchant((int) $this->merchant_id)->keywords(), TrackingKeywords::STATUS)));
     }
 
     public function messages()

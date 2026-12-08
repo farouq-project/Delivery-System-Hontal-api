@@ -78,6 +78,10 @@ class SendWhatsAppMessage implements ShouldQueue
             if ($message->event === 'reply') {
                 WaConversation::withoutGlobalScope(MerchantScope::class)->find($message->wa_conversation_id)?->resolveQuestions('reply');
             }
+            // …except that "the driver is on the way" answers a waiting "sudah sampai mana?"
+            if ($message->event === 'assigned') {
+                WaConversation::withoutGlobalScope(MerchantScope::class)->find($message->wa_conversation_id)?->resolveStatusQuestions();
+            }
         }
     }
 

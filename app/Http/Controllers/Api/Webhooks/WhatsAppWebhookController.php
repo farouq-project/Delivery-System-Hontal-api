@@ -190,6 +190,10 @@ class WhatsAppWebhookController extends Controller
                 continue;
             }
 
+            if ($this->followUp($conversation, $message)) {
+                continue; // after the customer's chat order: the bot answers (status, change requests, questions)
+            }
+
             try {
                 // First the unanswered clock (a tracking auto-reply may answer right after)
                 app(UnansweredWatcher::class)->received($account, $conversation, $message);
@@ -202,7 +206,7 @@ class WhatsAppWebhookController extends Controller
             } catch (\Throwable $e) {
                 report($e); // the message is stored either way; Meta must still get its 200
             }
-            if (!$reply && !$this->orderChange($conversation, $message)) {
+            if (!$reply) {
                 $this->intakeKeyword($account, $conversation, $message);
             }
         }
@@ -219,11 +223,11 @@ class WhatsAppWebhookController extends Controller
         }
     }
 
-    /** A message about a chat order already made and not delivered: the admin is told, the order stays as it is */
-    private function orderChange(WaConversation $conversation, WaMessage $message): bool
+    /** After-order mode: the bot stays with the customer until their chat order is finished */
+    private function followUp(WaConversation $conversation, WaMessage $message): bool
     {
         try {
-            return app(IntakeEngine::class)->orderChange($conversation, $message);
+            return (bool) app(IntakeEngine::class)->followUpTake($conversation, $message);
         } catch (\Throwable $e) {
             report($e);
             return false;
