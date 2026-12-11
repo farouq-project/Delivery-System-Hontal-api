@@ -286,6 +286,7 @@ Route::prefix('v1')->group(function () {
             Route::prefix('growth')->group(function () {
                 Route::get('executive', [GrowthDashboardController::class, 'executive']);
                 Route::get('sales',     [GrowthDashboardController::class, 'sales']);
+                Route::get('revenue-trend', [GrowthDashboardController::class, 'revenueTrend']);
                 Route::get('customers', [GrowthDashboardController::class, 'customers']);
                 Route::get('reports',    [GrowthDashboardController::class, 'reports']);
                 Route::get('operations', [GrowthDashboardController::class, 'operations']);

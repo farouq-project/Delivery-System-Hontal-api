@@ -60,6 +60,16 @@ class GrowthDashboardController extends Controller
         return (int) $user->merchant_id;
     }
 
+    /**
+     * Cached as plain data only. The cache never stores objects (config cache.serializable_classes
+     * = false): a cached Collection or model comes back as an incomplete object and the page fails
+     * (the Sales page did, every time the cache was warm). The ":v2" keys never read the old entries.
+     */
+    private function cached(string $key, \DateTimeInterface $ttl, callable $compute): array
+    {
+        return Cache::remember("{$key}:v2", $ttl, fn () => json_decode(json_encode($compute()), true) ?? []);
+    }
+
     private function merchantModel(Request $request): Merchant
     {
         $user = $request->user();
@@ -111,35 +121,16 @@ class GrowthDashboardController extends Controller
         $monthStart = Carbon::now()->startOfMonth()->startOfDay();
         $monthEnd   = Carbon::now()->endOfDay();
 
-        // Store as plain array to avoid PHP object deserialization issues in file cache.
-        try {
-            $byCustomerType = Cache::remember(
-                "growth.cust_type.{$merchantId}",
-                now()->addMinutes(10),
-                fn() => $this->analytics->revenueByCustomerType($merchantId, $monthStart, $monthEnd)->values()->all()
-            );
-        } catch (\Throwable $e) {
-            $byCustomerType = [];
-        }
+        $byCustomerType = $this->cached("growth.cust_type.{$merchantId}", now()->addMinutes(10),
+            fn() => $this->analytics->revenueByCustomerType($merchantId, $monthStart, $monthEnd)->values());
 
         // Top performers (all-time, cached)
-        $topCustomers = Cache::remember(
-            "bi.ranking.customers.{$merchantId}",
-            now()->addMinutes(10),
-            fn() => $this->analytics->topCustomers($merchantId, 5)
-        );
-
-        $topProducts = Cache::remember(
-            "bi.ranking.products.{$merchantId}",
-            now()->addMinutes(10),
-            fn() => $this->analytics->productRanking($merchantId, 5)
-        );
-
-        $topAreas = Cache::remember(
-            "bi.ranking.areas.{$merchantId}",
-            now()->addMinutes(10),
-            fn() => $this->analytics->areaMetrics($merchantId)
-        );
+        $topCustomers = collect($this->cached("bi.ranking.customers.5.{$merchantId}", now()->addMinutes(10),
+            fn() => $this->analytics->topCustomers($merchantId, 5)));
+        $topProducts = collect($this->cached("bi.ranking.products.5.{$merchantId}", now()->addMinutes(10),
+            fn() => $this->analytics->productRanking($merchantId, 5)));
+        $topAreas = collect($this->cached("bi.ranking.areas.{$merchantId}", now()->addMinutes(10),
+            fn() => $this->analytics->areaMetrics($merchantId)));
 
         return response()->json([
             'data' => [
@@ -151,6 +142,36 @@ class GrowthDashboardController extends Controller
                 'top_areas'        => $topAreas->take(5)->values(),
             ],
         ]);
+    }
+
+    /**
+     * Revenue per month, for the progress chart (BI Overview and Sales): the last N months
+     * (6 or 12), oldest first, delivered orders by their delivery date. The current month is
+     * flagged as month-to-date, with the same days of the month before for a fair comparison.
+     */
+    public function revenueTrend(Request $request): JsonResponse
+    {
+        if ($err = $this->guard($request)) return $err;
+        $months = in_array((int) $request->query('months', 6), [6, 12], true) ? (int) $request->query('months', 6) : 6;
+        $merchant = $this->merchantModel($request);
+        $now = Carbon::now();
+        $rows = array_map(fn (array $r) => $r + ['is_current' => $r['year_month'] === $now->format('Y-m')],
+            $this->growth->monthlyTrend($merchant, $months));
+
+        // The month before, up to the same day: "this month so far" against a like-for-like figure
+        $prevFrom = $now->copy()->subMonthNoOverflow()->startOfMonth();
+        $prevTo = $prevFrom->copy()->day(min($now->day, $prevFrom->daysInMonth))->setTimeFrom($now);
+        $samePeriod = (float) DB::table('delivery_orders')->where('merchant_id', $merchant->id)
+            ->where('status', BusinessRuleRegistry::REVENUE_STATUS)->whereNull('deleted_at')
+            ->whereBetween('delivered_at', [$prevFrom, $prevTo])->sum('order_value');
+
+        return response()->json(['data' => [
+            'months' => $months,
+            'rows' => $rows,
+            'current_month' => $now->format('Y-m'),
+            'day_of_month' => $now->day,
+            'previous_same_period_revenue' => $samePeriod,
+        ]]);
     }
 
     // ── Module 4: Customer Growth ─────────────────────────────────────────
@@ -183,40 +204,28 @@ class GrowthDashboardController extends Controller
         );
 
         // Monthly acquisition trend (6 months)
-        $acquisitionTrend = Cache::remember(
-            "growth.cust.acq.{$merchantId}",
-            now()->addMinutes(15),
-            fn() => $this->analytics->customerAcquisitionByMonth($merchantId, 6)->values()
-        );
+        $acquisitionTrend = $this->cached("growth.cust.acq.{$merchantId}", now()->addMinutes(15),
+            fn() => $this->analytics->customerAcquisitionByMonth($merchantId, 6)->values());
 
         // VIP customers
-        $vipCustomers = Cache::remember(
-            "growth.cust.vip.{$merchantId}",
-            now()->addMinutes(15),
+        $vipCustomers = collect($this->cached("growth.cust.vip.{$merchantId}", now()->addMinutes(15),
             fn() => Customer::where('merchant_id', $merchantId)
                 ->whereIn('vip_level', BusinessRuleRegistry::SEGMENT_VIP_LEVELS)
                 ->select(['id', 'customer_name', 'phone', 'vip_level', 'cluster', 'last_order_at', 'total_orders'])
                 ->orderByDesc('total_orders')
                 ->limit(20)
-                ->get()
-        );
+                ->get()));
 
         // Dormant customers (from customer_profiles)
         $dormantCount = ($segments['dormant'] ?? 0) + ($segments['lost'] ?? 0);
 
         // Top customers by value (all-time)
-        $topByValue = Cache::remember(
-            "bi.ranking.customers.{$merchantId}",
-            now()->addMinutes(10),
-            fn() => $this->analytics->topCustomers($merchantId, 10)
-        );
+        $topByValue = collect($this->cached("bi.ranking.customers.10.{$merchantId}", now()->addMinutes(10),
+            fn() => $this->analytics->topCustomers($merchantId, 10)));
 
         // Top by frequency
-        $topByFreq = Cache::remember(
-            "bi.ranking.cust_freq.{$merchantId}",
-            now()->addMinutes(10),
-            fn() => $this->analytics->topCustomersByFrequency($merchantId, 10)
-        );
+        $topByFreq = collect($this->cached("bi.ranking.cust_freq.{$merchantId}", now()->addMinutes(10),
+            fn() => $this->analytics->topCustomersByFrequency($merchantId, 10)));
 
         return response()->json([
             'data' => [

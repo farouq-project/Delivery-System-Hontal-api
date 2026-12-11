@@ -91,7 +91,7 @@ class MerchantGrowthService
     public function monthlyTrend(Merchant $merchant, int $months = 6): array
     {
         return Cache::remember(
-            "growth.sales.monthly.{$merchant->id}",
+            "growth.sales.monthly.{$merchant->id}.{$months}",
             now()->addMinutes(15),
             function () use ($merchant, $months) {
                 $revRows  = $this->analytics->revenueByMonth($merchant->id, $months);
