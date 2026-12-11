@@ -88,6 +88,8 @@ class MerchantPlatformController extends Controller
             'routing_mode'                => 'sometimes|string|in:economy,balanced,optimized',
             'max_stops_per_driver'        => 'sometimes|integer|min:1|max:200',
             'klotter_size'                => 'sometimes|integer|min:1|max:200',
+            'fuel_km_per_litre'           => 'sometimes|numeric|min:1|max:200',
+            'fuel_price_per_litre'        => 'sometimes|integer|min:0|max:1000000',
             'max_delivery_radius_km'      => 'sometimes|nullable|integer|min:1|max:500',
             'location_validation_radius'  => 'sometimes|nullable|integer|min:1|max:500',
             'auto_dispatch'               => 'sometimes|boolean',

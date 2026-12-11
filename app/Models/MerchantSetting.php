@@ -10,7 +10,7 @@ class MerchantSetting extends Model
     use HasFactory;
     protected $fillable = [
         'merchant_id', 'depot_address', 'depot_latitude', 'depot_longitude',
-        'routing_algorithm', 'auto_geocode_enabled', 'max_stops_per_driver', 'klotter_size',
+        'routing_algorithm', 'auto_geocode_enabled', 'max_stops_per_driver', 'klotter_size', 'fuel_km_per_litre', 'fuel_price_per_litre',
         'order_edit_pin', 'hide_driver_logout', 'location_validation_radius', 'location_change_warning_radius',
         'working_hours_start', 'working_hours_end', 'gps_ping_interval_sec', 'gps_history_days',
         // Phase 3 — Merchant Platform
@@ -31,6 +31,8 @@ class MerchantSetting extends Model
         'depot_longitude'                  => 'float',
         'max_stops_per_driver'             => 'integer',
         'klotter_size'                     => 'integer',
+        'fuel_km_per_litre'                => 'float',
+        'fuel_price_per_litre'             => 'integer',
         'location_validation_radius'        => 'integer',
         'location_change_warning_radius'    => 'integer',
         'gps_ping_interval_sec'            => 'integer',

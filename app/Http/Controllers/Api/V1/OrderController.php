@@ -9,7 +9,6 @@ use App\Models\DeliveryOrder;
 use App\Models\Driver;
 use App\Models\MerchantCashier;
 use App\Models\MerchantPaymentMethod;
-use App\Models\MerchantSetting;
 use App\Models\ProductCatalog;
 use App\Models\PooledRoute;
 use App\Models\PooledStop;
@@ -21,6 +20,7 @@ use App\Models\Scopes\MerchantScope;
 use App\Services\Geocoding\GoogleGeocodingService;
 use App\Services\OrderService;
 use App\Services\Orders\OrderLines;
+use App\Services\Reports\KlotterReport;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
@@ -658,57 +658,13 @@ class OrderController extends Controller
         return response()->json(['data' => $order->statusHistory()->with('changedBy:id,name,role')->get()]);
     }
 
+    /** The klotter page: each driver's klotters with delivery times and durations, and the ride's distance and fuel estimate */
     public function klotters(Request $request)
     {
         $request->validate(['date' => 'nullable|date']);
+        $date = $request->date ?? now()->format('Y-m-d');
 
-        $merchantId  = $request->user()->merchant_id;
-        $date        = $request->date ?? now()->format('Y-m-d');
-        $klotterSize = MerchantSetting::where('merchant_id', $merchantId)->value('klotter_size') ?? 7;
-
-        $orders = DeliveryOrder::with('driver:id,driver_name')
-            ->where('merchant_id', $merchantId)
-            ->where('requested_delivery_date', $date)
-            ->whereNotNull('driver_id')
-            ->orderBy('driver_id')
-            ->orderBy('route_sequence')
-            ->orderBy('order_created_at')
-            ->get();
-
-        $drivers = $orders->groupBy('driver_id')->map(function ($driverOrders) {
-            $driver  = $driverOrders->first()->driver;
-            $getTime = fn($o) => $o->assigned_at ?? $o->order_created_at;
-
-            $byMinute = $driverOrders
-                ->sortBy(fn($o) => $getTime($o)?->timestamp ?? 0)
-                ->groupBy(fn($o) => $getTime($o)?->format('H:i') ?? '—');
-
-            $klotterNumber = 1;
-            $allKlotters   = [];
-
-            foreach ($byMinute as $klotterOrders) {
-                $allKlotters[] = [
-                    'klotter_number' => $klotterNumber++,
-                    'dispatch_time'  => $getTime($klotterOrders->first())?->toISOString(),
-                    'orders'         => $klotterOrders->values(),
-                ];
-            }
-
-            return [
-                'driver_id'    => $driver?->id,
-                'driver_name'  => $driver?->driver_name,
-                'total_orders' => $driverOrders->count(),
-                'klotters'     => $allKlotters,
-            ];
-        })->values();
-
-        return response()->json([
-            'data' => [
-                'date'         => $date,
-                'klotter_size' => $klotterSize,
-                'drivers'      => $drivers,
-            ],
-        ]);
+        return response()->json(['data' => app(KlotterReport::class)->forDate((int) $request->user()->merchant_id, $date)]);
     }
 
     public function geocode(Request $request)

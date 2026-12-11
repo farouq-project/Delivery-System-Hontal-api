@@ -22,6 +22,9 @@ class SettingsController extends Controller
     {
         $data = $request->validate([
             'klotter_size'       => 'sometimes|integer|min:1|max:100',
+            // The driver fuel estimate on the klotter page
+            'fuel_km_per_litre'    => 'sometimes|numeric|min:1|max:200',
+            'fuel_price_per_litre' => 'sometimes|integer|min:0|max:1000000',
             'order_edit_pin'     => 'sometimes|nullable|string|regex:/^\d{3,6}$/',
             'depot_address'      => 'sometimes|nullable|string|max:500',
             'depot_latitude'     => 'sometimes|nullable|numeric|between:-90,90',

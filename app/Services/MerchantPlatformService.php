@@ -57,6 +57,8 @@ class MerchantPlatformService
             'routing_mode'                => $s->routing_mode ?? 'balanced',
             'max_stops_per_driver'        => $s->max_stops_per_driver ?? 20,
             'klotter_size'                => $s->klotter_size ?? 10,
+            'fuel_km_per_litre'           => (float) ($s->fuel_km_per_litre ?? 35),
+            'fuel_price_per_litre'        => (int) ($s->fuel_price_per_litre ?? 10000),
             'max_delivery_radius_km'      => $s->max_delivery_radius_km,
             'location_validation_radius'  => $s->location_validation_radius ?? 30,
             'auto_dispatch'               => (bool) ($s->auto_dispatch ?? false),
@@ -76,7 +78,7 @@ class MerchantPlatformService
         $allowed = [
             'depot_address', 'depot_latitude', 'depot_longitude',
             'routing_algorithm', 'routing_mode',
-            'max_stops_per_driver', 'klotter_size',
+            'max_stops_per_driver', 'klotter_size', 'fuel_km_per_litre', 'fuel_price_per_litre',
             'max_delivery_radius_km', 'location_validation_radius',
             'auto_dispatch', 'auto_geocode_enabled',
             'hide_driver_logout', 'order_edit_pin',
