@@ -34,6 +34,9 @@ class WaMessage extends Model
         'resolved_at'  => 'datetime',
     ];
 
+    /** A customer message the chat-order bot could not answer: it waits for an admin (see UnknownMessageReminders) */
+    public const BOT_UNKNOWN = 'bot_unknown';
+
     /** Message types that carry a file the admin can open */
     public const MEDIA_TYPES = ['image', 'document', 'sticker', 'video'];
 

@@ -327,6 +327,7 @@ Route::prefix('v1')->group(function () {
         Route::post('intakes/{intake}/mark-paid',          [WhatsAppIntakeController::class, 'markPaid']);
         Route::post('intakes/{intake}/resume',             [WhatsAppIntakeController::class, 'resume']);
         Route::post('intakes/{intake}/cancel',             [WhatsAppIntakeController::class, 'cancel']);
+        Route::post('intakes/{intake}/close-followup',     [WhatsAppIntakeController::class, 'closeFollowUp']);
         Route::get('chats',                                [WhatsAppIntakeController::class, 'chats']);
         Route::get('messages/{message}/media',             [WhatsAppIntakeController::class, 'media']);
         Route::post('chats/{conversation}/start-order',    [WhatsAppIntakeController::class, 'start']);

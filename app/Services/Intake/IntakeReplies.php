@@ -173,6 +173,23 @@ class IntakeReplies
         return $this->own($this->settings?->intake_cannot_answer, self::DEFAULT_CANNOT_ANSWER);
     }
 
+    /** Products answered from the catalogue: the list, the prices or the stock */
+    public function catalogue(string $kind, array $lines, int $more): string
+    {
+        $head = match ($kind) {
+            'price' => "Harganya ya {$this->s()} 😊",
+            'stock' => "Stoknya ya {$this->s()} 😊",
+            default => "Produk yang tersedia ya {$this->s()} 😊",
+        };
+        return $head . "\n" . implode("\n", $lines) . ($more > 0 ? "\n…dan {$more} produk lain" : '');
+    }
+
+    /** After the catalogue, when nothing is ordered yet */
+    public function askWhich(): string
+    {
+        return "Mau pesan yang mana {$this->s()}? Tulis nama barang dan jumlahnya ya 😊";
+    }
+
     /** A change to an order already made: the admin confirms (editable per merchant) */
     public function changeReceived(): string
     {

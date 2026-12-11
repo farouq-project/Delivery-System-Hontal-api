@@ -47,11 +47,17 @@ class WaConversation extends Model
      */
     public function resolveQuestions(string $by): int
     {
-        $resolved = WaMessage::withoutGlobalScope(MerchantScope::class)
+        $open = WaMessage::withoutGlobalScope(MerchantScope::class)
             ->where('wa_conversation_id', $this->id)
             ->whereNotNull('attention_reason')
-            ->whereNull('resolved_at')
+            ->whereNull('resolved_at');
+        // The bot answering something else does not answer a message it could not (an admin must)
+        $bot = $by === 'intake';
+        $resolved = (clone $open)->when($bot, fn ($q) => $q->where('attention_reason', '<>', WaMessage::BOT_UNKNOWN))
             ->update(['resolved_at' => now(), 'resolved_by' => $by]);
+        if ($bot && (clone $open)->where('attention_reason', WaMessage::BOT_UNKNOWN)->exists()) {
+            return $resolved; // still waiting for an admin
+        }
         if ($resolved || $this->needs_attention || $this->unanswered_since || $this->unanswered_alerted_at) {
             $this->update(['needs_attention' => false, 'unanswered_since' => null, 'unanswered_alerted_at' => null]);
         }

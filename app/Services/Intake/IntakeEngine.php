@@ -29,6 +29,8 @@ use App\Services\WhatsApp\PhoneNumber;
 use App\Services\WhatsApp\TrackingAutoReply;
 use App\Services\WhatsApp\TrackingKeywords;
 use App\Services\WhatsApp\UnansweredWatcher;
+use App\Services\WhatsApp\UnknownMessageReminders;
+use App\Services\FeatureManager;
 use App\Services\WhatsApp\WhatsAppClient;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -56,8 +58,12 @@ use Illuminate\Support\Str;
  * - The order is an ordinary order: notifications, tracking and alerts work as for any other.
  *   It is filed under the cashier "Chat WhatsApp" and its product lines are stored with prices.
  * - Answers go out after a natural delay (IntakeScheduler). Asked whether it is a bot, it says
- *   so; asked again, or clearly asked something only the shop can answer, it hands the chat to
- *   the admin. A greeting or "mau pesan bisa?" always goes on with the order.
+ *   so; asked again, it hands the chat to the admin. Something it cannot answer gets no reply:
+ *   the admins are reminded after 5 and 30 minutes until someone answers. A greeting or "mau
+ *   pesan bisa?" always goes on with the order.
+ * - "ada barang apa saja?", "harga telur berapa?", "galon ready?" are answered from the
+ *   merchant's catalogue (prices, and stock where inventory is kept), without the model; such
+ *   a question from a customer with no chat order starts one.
  * - The model sees only this chat order's own messages, never older requests, deleted messages,
  *   reactions or edits.
  * - Once the items are known the customer sees the prices and the total, then the address is
@@ -90,7 +96,11 @@ class IntakeEngine
         'ai_cap' => 'batas pemakaian AI untuk pesanan ini sudah tercapai',
         'auto_pause' => 'lebih dari 3 kali diteruskan ke admin untuk pesanan ini',
         'admin_stop' => 'dihentikan admin (#stop)',
+        'admin_closed' => 'ditutup admin di Hontal',
     ];
+
+    /** The longest catalogue answer, in lines */
+    private const CATALOGUE_LINES = 30;
 
     /** After-order mode: the bot pauses in the chat after more hand-overs than this for one order */
     public const FOLLOWUP_MAX_HANDOVERS = 3;
@@ -324,9 +334,9 @@ class IntakeEngine
         if ($intake->isOpen()) {
             $this->advance($intake);
         }
-        if ($this->prefix !== null && $intake->isOpen()) {
+        if ($this->prefix !== null && $intake->isOpen() && !$this->quiet) {
             $this->prefix = null;
-            $this->say($intake, $this->replies($intake)->greeting()); // nothing else was said
+            $this->say($intake, $this->replies($intake)->greeting()); // nothing else was said (and nothing left for the admin)
         }
         $this->waitForCustomer($intake);
     }
@@ -412,6 +422,9 @@ class IntakeEngine
             }
             return;
         }
+        if ($this->catalogueAnswer($intake, $text, !($intake->items ?? []))) {
+            return; // "ada barang apa saja?", "harga galon berapa?": from the merchant's data
+        }
         if (Openers::only($text)) {
             $this->chatty = true; // "halo kak mau pesan bisa?": the bot asks what to order (or its question again)
             return;
@@ -437,8 +450,11 @@ class IntakeEngine
         if ($x->asksIfBot) {
             $asked = (int) (($intake->retries ?? [])['bot_asked'] ?? 0) + 1;
             $intake->update(['retries' => ['bot_asked' => $asked] + ($intake->retries ?? [])]);
-            if ($asked > 1) { // still probing about the system: a person answers
-                $this->handover($intake, 'bot_probe', $this->replies($intake)->cannotAnswer(), '"' . Str::limit($text, 300) . '"');
+            if ($asked > 1) { // still probing about the system: a person answers (no reply; the admins are reminded)
+                $this->handover($intake, 'bot_probe', false, null, false);
+                if ($last) {
+                    $this->leaveForAdmin($last);
+                }
                 return;
             }
             $this->say($intake, $this->replies($intake)->botDisclosure());
@@ -462,10 +478,14 @@ class IntakeEngine
                 }
                 break;
             case 'question':
-                // Only a clear question for the shop, with nothing to order in it, goes to the admin.
+                // Only a clear question for the shop, with nothing to order in it, goes to the admin: no reply,
+                // the admins are reminded; the bot goes on with the order on the next message.
                 // "mau pesan bisa?" or an unsure reading: the bot goes on and asks what to order.
                 if (!$x->asksIfBot && $x->shopMustAnswer && !$this->hasOrderDetails($x) && !Openers::only($text)) {
-                    $this->handover($intake, 'cannot_answer', $this->replies($intake)->cannotAnswer(), '"' . Str::limit($text, 300) . '"');
+                    if ($last) {
+                        $this->leaveForAdmin($last);
+                    }
+                    $this->quiet = true;
                     return;
                 }
                 $this->chatty = true;
@@ -722,8 +742,8 @@ class IntakeEngine
             $this->text($intake, $caption, $m);
             return;
         }
-        $this->say($intake, $this->replies($intake)->forwardQuestion());
-        $this->alert($intake, 'intake_question', 'Pelanggan mengirim gambar', 'gambar tanpa keterangan di chat pesanan (bot tetap melanjutkan)');
+        $this->leaveForAdmin($m); // a photo without words: the admin looks at it
+        $this->quiet = true;
     }
 
     private function paymentProof(WaIntake $intake, WaMessage $m, array $payload): void
@@ -760,9 +780,8 @@ class IntakeEngine
             return;
         }
         $reply = app(TrackingAutoReply::class)->handle($account, $conversation, $m, Carbon::parse($m->created_at));
-        if (!$reply && !$m->fresh()->attention_reason) { // not answered and not flagged by the auto-reply either
-            $this->say($intake, $this->replies($intake)->trackingForwarded());
-            $this->alert($intake, 'intake_question', 'Pertanyaan pelanggan perlu dibalas', '"' . Str::limit((string) $m->body, 200) . '"');
+        if (!$reply && !$m->fresh()->attention_reason) { // not answered and not flagged by the auto-reply either: the admin answers
+            $this->leaveForAdmin($m);
         }
     }
 
@@ -1120,7 +1139,7 @@ class IntakeEngine
         return "ORD-{$today}-" . str_pad((string) Cache::increment($cacheKey), 4, '0', STR_PAD_LEFT);
     }
 
-    private function handover(WaIntake $intake, string $reason, bool|string $tell = true, ?string $quote = null): void
+    private function handover(WaIntake $intake, string $reason, bool|string $tell = true, ?string $quote = null, bool $alertNow = true): void
     {
         $intake->update(['status' => 'handed_over', 'handover_reason' => $reason, 'pending_question' => null, 'waiting_since' => null,
                          'reply_due_at' => null, 'reply_nudge' => false]);
@@ -1128,7 +1147,7 @@ class IntakeEngine
         if ($tell !== false && $reason !== 'window_closed') {
             $this->say($intake, is_string($tell) ? $tell : $this->replies($intake)->handover());
         }
-        if (!in_array($reason, ['admin_replied', 'admin_stop'], true)) {
+        if ($alertNow && !in_array($reason, ['admin_replied', 'admin_stop'], true)) {
             $this->alert($intake, $reason === 'order_change' ? 'intake_change' : 'intake_handover',
                 $reason === 'order_change' ? 'Permintaan perubahan pesanan' : 'Chat pesanan perlu dibantu admin',
                 self::reasonText($reason) . ($quote ? ": {$quote}" : '') . '. Bot berhenti di chat ini; mohon dibalas langsung.');
@@ -1253,6 +1272,9 @@ class IntakeEngine
             $this->toAdmin($intake, $texts->last()); // the order is finished: the usual unanswered-message flow
             return;
         }
+        if ($this->catalogueAnswer($intake, $text, false)) {
+            return;
+        }
         if (Openers::only($text)) {
             $this->newOrder($intake, $texts->first());
             return;
@@ -1262,7 +1284,7 @@ class IntakeEngine
         $r = $this->replies($intake);
         $cap = max(1, (int) ($settings->intake_followup_ai_cap ?? 10));
         if ($intake->followup_ai_calls >= $cap || $this->overBudget((int) $intake->merchant_id)) {
-            $this->followUpHandover($intake, $order, $intake->followup_ai_calls >= $cap ? 'ai_cap' : 'budget', $r->handover(), $text);
+            $this->followUpHandover($intake, $order, $intake->followup_ai_calls >= $cap ? 'ai_cap' : 'budget', null, $text, $texts->last());
             return;
         }
         $intake->update(['followup_ai_calls' => $intake->followup_ai_calls + 1]);
@@ -1273,7 +1295,7 @@ class IntakeEngine
         } catch (AiException $e) {
             Log::warning('[WA INTAKE] AI failed after the order', ['intake_id' => $intake->id, 'error' => $e->getMessage()]);
             $this->logUsage((int) $intake->merchant_id, $intake, $e->usage, $provider, $model, 'followup', $e->getMessage());
-            $this->followUpHandover($intake, $order, 'ai_error', $r->handover(), $text);
+            $this->followUpHandover($intake, $order, 'ai_error', null, $text, $texts->last());
             return;
         }
         $this->logUsage((int) $intake->merchant_id, $intake, $x->usage, $provider, $model, 'followup');
@@ -1289,9 +1311,9 @@ class IntakeEngine
         } elseif ($x->asksIfBot) {
             $this->say($intake, $r->botDisclosure());
         } elseif ($x->intent === 'question' && $x->shopMustAnswer) {
-            $this->followUpHandover($intake, $order, 'cannot_answer', $r->cannotAnswer(), $text);
+            $this->followUpHandover($intake, $order, 'cannot_answer', null, $text, $texts->last());
         } else {
-            $this->toAdmin($intake, $texts->last());
+            $this->leaveForAdmin($texts->last()); // not something the bot can answer: no reply, the admins are reminded
         }
     }
 
@@ -1316,14 +1338,26 @@ class IntakeEngine
         }
     }
 
-    /** A change request or a question for the admin: the reply, an alert, and the pause after too many */
-    private function followUpHandover(WaIntake $intake, DeliveryOrder $order, string $reason, string $reply, string $text): void
+    /**
+     * A change request or a question for the admin, and the pause after too many. A change request
+     * gets the merchant's reply and an alert at once; what the bot cannot answer gets no reply and
+     * the 5- and 30-minute reminders ($reply null, $message given).
+     */
+    private function followUpHandover(WaIntake $intake, DeliveryOrder $order, string $reason, ?string $reply, string $text, ?WaMessage $message = null): void
     {
-        $this->say($intake, $reply);
+        if ($reply !== null) {
+            $this->say($intake, $reply);
+        }
         $count = $intake->followup_handovers + 1;
         $pause = $count > self::FOLLOWUP_MAX_HANDOVERS;
         $intake->update(['followup_handovers' => $count]
             + ($pause ? ['followup_paused_at' => now(), 'followup_pause_reason' => 'auto_pause', 'reply_due_at' => null] : []));
+        if ($reply === null && $message) {
+            $this->leaveForAdmin($message);
+            if (!$pause) {
+                return; // the reminders tell the admins
+            }
+        }
         $change = $reason === 'order_change';
         $name = $intake->customer_name ?: WaConversation::withoutGlobalScope(MerchantScope::class)->whereKey($intake->wa_conversation_id)->value('profile_name');
         $phone = PhoneNumber::display($intake->wa_id);
@@ -1334,6 +1368,78 @@ class IntakeEngine
             . ($pause ? ' Bot dijeda otomatis, mohon cek percakapan (lanjutkan dengan "Resume bot").' : ''),
             config('whatsapp.dashboard_url') . ($pause ? '/chat-orders?intake=' . $intake->ulid : '/orders?search=' . rawurlencode((string) $order->order_number)),
             ['order_id' => $order->id]);
+    }
+
+    /**
+     * Something the bot cannot answer: no reply. The message waits for an admin and the admins get a
+     * push reminder after 5 and 30 minutes, until someone answers or marks the chat handled.
+     */
+    private function leaveForAdmin(WaMessage $message): void
+    {
+        app(UnknownMessageReminders::class)->schedule($message);
+    }
+
+    /**
+     * "ada barang apa saja?", "harga galon berapa?", "telur ready?": answered from the merchant's
+     * catalogue (prices; stock where inventory is kept). With nothing ordered yet the answer asks
+     * what to order; otherwise the bot asks its own question again. False when it is not one.
+     */
+    private function catalogueAnswer(WaIntake $intake, string $text, bool $askWhich): bool
+    {
+        $catalogue = $this->catalogue($intake);
+        $question = $catalogue->isEmpty() ? null : CatalogueQuestions::detect($text, $catalogue->entries());
+        if (!$question) {
+            return false;
+        }
+        $r = $this->replies($intake);
+        $entries = $question['ids'] ? array_values(array_filter(array_map(fn ($id) => $catalogue->find($id), $question['ids']))) : $catalogue->entries();
+        $tracked = app(FeatureManager::class)->isEnabled((int) $intake->merchant_id, 'inventory');
+        $lines = array_map(function (array $e) use ($question, $tracked) {
+            $price = IntakeReplies::rupiah($e['price']);
+            $units = IntakeCatalogue::unitsInStock($e);
+            if ($question['kind'] === CatalogueQuestions::STOCK) {
+                return "• {$e['name']}: " . (!$tracked ? "ready — {$price}" : ($units > 0 ? "stok {$units} {$e['unit']} — {$price}" : 'habis'));
+            }
+            return "• {$e['name']} — {$price}" . ($tracked && $question['kind'] === CatalogueQuestions::LIST ? ($units > 0 ? " (stok {$units})" : ' (habis)') : '');
+        }, array_slice($entries, 0, self::CATALOGUE_LINES));
+        $answer = $r->catalogue($question['kind'], $lines, max(0, count($entries) - self::CATALOGUE_LINES));
+        if ($askWhich && $intake->isOpen()) {
+            $intake->update(['pending_question' => 'items', 'status' => 'collecting']);
+            $this->asked = 'items';
+            $this->say($intake, $answer . "\n\n" . $r->askWhich());
+            return true;
+        }
+        $this->say($intake, $answer);
+        $this->chatty = true; // then the bot's own question again, if any
+        return true;
+    }
+
+    /**
+     * A customer with no chat order asks about the products: the answer, and a chat order starts
+     * (the bot then waits for what they want). Only where the bot is on and not paused in the chat.
+     */
+    public function catalogueStart(WaConversation $conversation, WaMessage $message): bool
+    {
+        $settings = TenantWaSetting::forMerchant((int) $conversation->merchant_id);
+        if (!$settings->intakes() || $message->type !== 'text' || WaIntake::activeFor($conversation->id)) {
+            return false;
+        }
+        $previous = $this->followUpIntake($conversation->id);
+        if ($previous?->followupPaused()) {
+            return false; // the admin paused the bot in this chat
+        }
+        $catalogue = new IntakeCatalogue((int) $conversation->merchant_id);
+        if ($catalogue->isEmpty() || !CatalogueQuestions::detect((string) $message->body, $catalogue->entries())) {
+            return false;
+        }
+        try {
+            $intake = $this->start($conversation, 'catalogue', null, $message->id);
+        } catch (IntakeException) {
+            return false;
+        }
+        $message->update(['wa_intake_id' => $intake->id]);
+        $this->scheduler->nudge($intake);
+        return true;
     }
 
     /** Nothing for the bot to say: the message waits for the admin like any unanswered one */
@@ -1492,6 +1598,15 @@ class IntakeEngine
             $answered ? (int) (clone $messages)->where('direction', 'inbound')->where('id', '<', $answered->id)->max('id') : 0,
             $handled ? (int) (clone $messages)->where('direction', 'inbound')->where('created_at', '<=', $handled)->max('id') : 0,
         );
+    }
+
+    /** "Stop following up": the bot no longer answers about this order (the order itself is not touched) */
+    public function closeFollowUp(WaIntake $intake): void
+    {
+        if ($intake->status !== 'completed' || !$intake->order_id) {
+            throw new IntakeException('Only a chat order whose order was made can be closed this way.');
+        }
+        $intake->update(['followup_paused_at' => now(), 'followup_pause_reason' => 'admin_closed', 'followup_quiet_until' => null, 'reply_due_at' => null]);
     }
 
     public function cancelByAdmin(WaIntake $intake): void

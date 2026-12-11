@@ -764,8 +764,9 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame('Selamat datang di Toko Segar kak 🙏 Mau order apa?', $this->bot()[0]);
     }
 
-    public function test_probing_about_the_bot_or_an_unanswerable_question_hands_over_with_the_cannot_answer_text(): void
+    public function test_probing_about_the_bot_hands_over_and_an_unanswerable_question_gets_no_reply_but_reminders(): void
     {
+        config(['whatsapp.queue_connection' => 'database']);
         [, $owner] = $this->shop(['intake_bot_reply' => 'Iya kak, ini sistem otomatis {shop} 😊']);
         $this->say('halo');
         $this->startOrder($owner);
@@ -774,20 +775,30 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertStringContainsString('Iya kak, ini sistem otomatis Toko Segar 😊', implode("\n", $this->bot()));
         $this->assertSame('collecting', $this->intake()->status);
 
+        $sent = count($this->bot());
         $this->ai->will(['intent' => 'question', 'asks_if_bot' => true]);
         $this->say('pakai AI apa? siapa yang bikin?');
         $this->assertSame(['handed_over', 'bot_probe'], [$this->intake()->status, $this->intake()->handover_reason]);
-        $this->assertSame(IntakeReplies::DEFAULT_CANNOT_ANSWER, $this->lastBot());
-        $this->assertStringContainsString('"pakai AI apa? siapa yang bikin?"', $this->alerts('intake_handover')->first()->body);
+        $this->assertCount($sent, $this->bot()); // no "belum bisa jawab": the admin answers
+        $this->assertCount(0, $this->alerts('intake_handover'));
+        $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason);
 
-        // A question it cannot answer, in a new chat order
+        // A question it cannot answer, in a new chat order: no reply, the bot goes on afterwards
+        $this->appReply('#stop');
+        $this->travel(1)->minute();
         $this->say('kak');
         $this->ai->will(['intent' => 'smalltalk']);
         $this->startOrder($owner);
+        $sent = count($this->bot());
         $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
         $this->say('bisa kirim ke luar kota? ongkirnya berapa?');
-        $this->assertSame(['handed_over', 'cannot_answer'], [$this->intake()->status, $this->intake()->handover_reason]);
-        $this->assertSame(IntakeReplies::DEFAULT_CANNOT_ANSWER, $this->lastBot());
+        $this->assertSame('collecting', $this->intake()->status);
+        $this->assertCount($sent, $this->bot());
+        $this->assertNotContains(IntakeReplies::DEFAULT_CANNOT_ANSWER, $this->bot());
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 2]));
+        $this->say('galon 2 deh');
+        $this->assertStringContainsString('Mau dikirim ke alamat mana kak?', $this->lastBot()); // the order goes on
+        $this->assertNotNull($this->conversation()->fresh()->unanswered_since); // the bot's answer is not the admin's
     }
 
     public function test_answers_come_after_the_natural_delay_with_typing_and_several_messages_are_answered_together(): void
@@ -927,18 +938,21 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertNull($this->conversation()->fresh()->unanswered_since);
     }
 
-    public function test_after_the_order_a_question_the_bot_cannot_answer_hands_over_and_the_bot_keeps_answering(): void
+    public function test_after_the_order_a_question_the_bot_cannot_answer_gets_no_reply_and_the_bot_keeps_answering(): void
     {
         [, $owner] = $this->shop();
         $this->orderPlaced($owner);
+        $sent = count($this->bot());
         $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
         $this->say('kak bisa minta nota pembelian?');
-        $this->assertSame(IntakeReplies::DEFAULT_CANNOT_ANSWER, $this->lastBot());
-        $this->assertStringContainsString('"kak bisa minta nota pembelian?"', $this->alerts('intake_handover')->sole()->body);
+        $this->assertCount($sent, $this->bot()); // no "belum bisa jawab"
+        $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason);
+        $this->assertSame(1, $this->intake()->followup_handovers);
 
         $this->say('pesanan saya kapan dikirim kak?'); // later messages: the bot still answers
         $this->assertStringContainsString('masih diproses', $this->lastBot());
         $this->assertNull($this->intake()->followup_paused_at);
+        $this->assertNotNull($this->conversation()->fresh()->unanswered_since); // the question still waits for the admin
     }
 
     public function test_more_than_three_hand_overs_for_one_order_pause_the_bot_until_resumed(): void
@@ -952,6 +966,7 @@ class WhatsAppIntakeTest extends TestCase
         $intake = $this->intake();
         $this->assertSame([4, 'auto_pause'], [$intake->followup_handovers, $intake->followup_pause_reason]);
         $this->assertNotNull($intake->followup_paused_at);
+        $this->assertNotContains(IntakeReplies::DEFAULT_CANNOT_ANSWER, $this->bot());
         $paused = AdminAlert::withoutGlobalScopes()->where('channel', 'in_app')->where('title', 'Bot dijeda otomatis')->sole();
         $this->assertStringContainsString('Bot dijeda otomatis, mohon cek percakapan', $paused->body);
         $this->assertStringContainsString('/chat-orders?intake=' . $intake->ulid, $paused->url);
@@ -1001,10 +1016,11 @@ class WhatsAppIntakeTest extends TestCase
             $this->ai->will($this->items(['catalogue_id' => $this->gas, 'text' => 'gas', 'quantity' => 1]));
             $this->say($text);
         }
-        $this->say('kak bisa dikirim pakai kardus?'); // over the limit: to the admin without the model
+        $sent = count($this->bot());
+        $this->say('kak bisa dikirim pakai kardus?'); // over the limit: to the admin without the model, no reply
         $this->assertSame($calls + 2, count($this->ai->calls));
-        $this->assertSame('Baik kak, admin kami yang lanjut bantu ya 🙏', $this->lastBot());
-        $this->assertStringContainsString('Batas pemakaian AI untuk pesanan ini sudah tercapai', $this->alerts('intake_handover')->last()->body);
+        $this->assertCount($sent, $this->bot());
+        $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason);
         $this->say('sampai mana kak?'); // rules still answer
         $this->assertStringContainsString('masih diproses', $this->lastBot());
         $this->assertSame(2, $this->intake()->followup_ai_calls);
@@ -1137,10 +1153,10 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame('JPEG-BYTES', $this->actingAs($owner)->get("/api/v1/whatsapp/messages/{$photo['id']}/media")->assertOk()->streamedContent());
 
         $this->travel(7)->minutes();
-        $this->say2('halo kak, mau tanya stok');
+        $this->say2('halo kak, mau tanya ongkir');
         $chats = collect($this->actingAs($owner)->getJson('/api/v1/whatsapp/chats')->assertOk()->json('data.chats'));
         $waiting = $chats->firstWhere('phone', '0812-0000-5678');
-        $this->assertSame(['halo kak, mau tanya stok'], array_column($waiting['messages'], 'body'));
+        $this->assertSame(['halo kak, mau tanya ongkir'], array_column($waiting['messages'], 'body'));
         $this->assertNotNull($waiting['waiting_since']);
         $ours = $chats->firstWhere('phone', '0812-0000-1234');
         $this->assertCount(3, $ours['messages']); // the last few, newest last
@@ -1227,15 +1243,17 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame('collecting', $this->intake()->status);
         $this->assertSame('Mau pesan apa kak? Tulis nama barang dan jumlahnya ya 😊', $this->lastBot());
 
-        // A clear question for the shop: handed over, the greeting never in the same message
+        // A clear question for the shop: no reply at all (not even the greeting); the admins are reminded
         $this->appReply('#stop');
         $this->travel(1)->minute();
-        $this->say('harga galon berapa kak? ada promo?');
+        $this->say('ada promo minggu ini kak?');
         $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
+        $sent = count($this->bot());
         $this->startOrder($owner);
-        $this->assertSame(['handed_over', 'cannot_answer'], [$this->intake()->status, $this->intake()->handover_reason]);
-        $this->assertSame(IntakeReplies::DEFAULT_CANNOT_ANSWER, $this->lastBot());
-        $this->assertCount(1, $this->alerts('intake_handover'));
+        $this->assertSame('collecting', $this->intake()->status);
+        $this->assertCount($sent, $this->bot());
+        $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason);
+        $this->assertCount(0, $this->alerts('intake_handover'));
     }
 
     public function test_deleted_messages_are_never_read_answered_or_counted_as_questions(): void
@@ -1268,8 +1286,8 @@ class WhatsAppIntakeTest extends TestCase
     public function test_resume_reads_what_the_customer_wrote_while_paused_then_every_new_message(): void
     {
         [, $owner] = $this->shop();
-        $this->say('harga galon berapa kak?');
-        $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
+        $this->say('kak mau ngobrol sama admin aja');
+        $this->ai->will(['intent' => 'other', 'wants_human' => true]);
         $this->startOrder($owner);
         $this->assertSame('handed_over', $this->intake()->status);
         $this->say('Halo kak mau pesan'); // while paused: the bot stays quiet
@@ -1288,8 +1306,8 @@ class WhatsAppIntakeTest extends TestCase
     public function test_resume_skips_what_the_admin_answered_and_otherwise_asks_the_current_question_again(): void
     {
         [, $owner] = $this->shop();
-        $this->say('harga galon berapa kak?');
-        $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
+        $this->say('kak mau ngobrol sama admin aja');
+        $this->ai->will(['intent' => 'other', 'wants_human' => true]);
         $this->startOrder($owner);
         $this->say('galon 3 dong kalau gitu');
         $this->appReply('Galon Rp 20.000 kak'); // the admin answered from the WhatsApp app
@@ -1364,14 +1382,160 @@ class WhatsAppIntakeTest extends TestCase
     public function test_a_handed_over_chat_replaced_by_a_new_order_keeps_the_customers_newer_messages(): void
     {
         [, $owner] = $this->shop();
-        $this->say('harga galon berapa kak?');
-        $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
+        $this->say('kak mau ngobrol sama admin aja');
+        $this->ai->will(['intent' => 'other', 'wants_human' => true]);
         $this->startOrder($owner);
         $this->say('ya udah galon 2 aja kak'); // while handed over
         $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 2]));
         $this->startOrder($owner); // a new chat order replaces the paused one
         $this->assertSame(['ya udah galon 2 aja kak'], last($this->ai->calls)['messages']);
         $this->assertStringContainsString('kirim lokasi', $this->lastBot());
+    }
+
+    /** The customer's latest message */
+    private function lastInbound(): WaMessage
+    {
+        return WaMessage::withoutGlobalScope(MerchantScope::class)->where('direction', 'inbound')->latest('id')->firstOrFail();
+    }
+
+    private function reminders(): \Illuminate\Support\Collection
+    {
+        return AdminAlert::withoutGlobalScopes()->where('kind', 'intake_question')->where('channel', 'in_app')->orderBy('id')->pluck('title');
+    }
+
+    public function test_a_message_the_bot_cannot_answer_reminds_the_admins_after_5_and_30_minutes(): void
+    {
+        [, $owner] = $this->shop();
+        $this->say('halo kak mau pesan');
+        $this->startOrder($owner);
+        $this->photo(); // a photo without words: once broke the bot (a reply text that no longer existed)
+        $this->assertCount(1, $this->bot());
+        $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason);
+
+        $this->worker(4 * 60);
+        $this->assertCount(0, $this->reminders());
+        $this->worker(61);
+        $this->assertSame(['Pesan pelanggan belum dibalas (5 menit)'], $this->reminders()->all());
+        $this->assertStringContainsString('/chat-orders?intake=' . $this->intake()->ulid,
+            AdminAlert::withoutGlobalScopes()->where('kind', 'intake_question')->latest('id')->value('url'));
+        $this->worker(25 * 60);
+        $this->assertSame(['Pesan pelanggan belum dibalas (5 menit)', 'Pesan pelanggan belum dibalas (30 menit)'], $this->reminders()->all());
+        $this->worker(60 * 60);
+        $this->assertCount(2, $this->reminders()); // two layers only
+    }
+
+    public function test_an_admin_answer_or_mark_handled_stops_the_reminders(): void
+    {
+        [, $owner] = $this->shop();
+        $this->say('kak bisa kirim ke luar kota?');
+        $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
+        $this->startOrder($owner);
+        $this->worker(6 * 60);
+        $this->assertCount(1, $this->reminders());
+        $this->appReply('Bisa kak, ongkirnya beda ya'); // the admin answers
+        $this->assertNotNull($this->lastInbound()->resolved_at);
+        $this->worker(30 * 60);
+        $this->assertCount(1, $this->reminders());
+
+        // Another chat: "Mark handled" before the first reminder
+        $this->say2('kak kok bot sih jawabnya');
+        $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->where('wa_id', '6281200005678')->firstOrFail();
+        app(\App\Services\WhatsApp\UnknownMessageReminders::class)->schedule(WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)->latest('id')->first());
+        $this->actingAs($owner)->postJson("/api/v1/whatsapp/chats/{$conversation->id}/handled")->assertNoContent();
+        $this->worker(40 * 60);
+        $this->assertCount(1, $this->reminders());
+    }
+
+    public function test_product_questions_are_answered_from_the_catalogue(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $this->say('halo kak mau pesan');
+        $this->startOrder($owner);
+        $calls = count($this->ai->calls);
+
+        $this->say('kak ada barang apa saja?');
+        $this->assertSame("Produk yang tersedia ya kak 😊\n• Aqua Galon 19L (galon) — Rp 20.000\n• Gas Elpiji 3 kg (tabung) — Rp 22.000\n\nMau pesan yang mana kak? Tulis nama barang dan jumlahnya ya 😊",
+            $this->lastBot());
+        $this->say('harga galon berapa kak?');
+        $this->assertSame("Harganya ya kak 😊\n• Aqua Galon 19L (galon) — Rp 20.000\n\nMau pesan yang mana kak? Tulis nama barang dan jumlahnya ya 😊", $this->lastBot());
+        $this->say('gas ready?');
+        $this->assertStringStartsWith("Stoknya ya kak 😊\n• Gas Elpiji 3 kg (tabung): ready — Rp 22.000", $this->lastBot());
+        $this->assertSame($calls, count($this->ai->calls)); // no model
+        $this->assertSame('items', $this->intake()->pending_question);
+
+        // Where inventory is kept: the stock in each selling unit
+        app(\App\Services\FeatureManager::class)->enable($merchant, 'inventory');
+        DB::table('products')->where('merchant_id', $merchant->id)->where('name', 'Aqua Galon 19L')->update(['stock_qty' => 7]);
+        $this->say('stok galon masih ada?');
+        $this->assertStringStartsWith("Stoknya ya kak 😊\n• Aqua Galon 19L (galon): stok 7 galon — Rp 20.000", $this->lastBot());
+        $this->say('gas ready?');
+        $this->assertStringStartsWith("Stoknya ya kak 😊\n• Gas Elpiji 3 kg (tabung): habis", $this->lastBot());
+
+        // Not a product of the shop: not answered from the catalogue
+        $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
+        $sent = count($this->bot());
+        $this->say('harga beras berapa kak?');
+        $this->assertCount($sent, $this->bot());
+        $this->assertSame($calls + 1, count($this->ai->calls));
+    }
+
+    public function test_a_product_question_without_a_chat_order_is_answered_and_starts_one(): void
+    {
+        [$merchant] = $this->shop();
+        $this->say('kak yang ready produk apa aja?');
+        $intake = $this->intake();
+        $this->assertSame(['catalogue', 'collecting', 'items'], [$intake->started_by, $intake->status, $intake->pending_question]);
+        $this->assertStringStartsWith("Halo kak 😊\n\nProduk yang tersedia ya kak 😊\n• Aqua Galon 19L (galon) — Rp 20.000", $this->lastBot());
+        $this->assertSame([], $this->ai->calls);
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 1]));
+        $this->say('galon 1 ya');
+        $this->assertStringContainsString('Mau dikirim ke alamat mana kak?', $this->lastBot());
+
+        // The bot off: nothing
+        \App\Models\TenantWaSetting::forMerchant($merchant->id)->update(['intake_enabled' => false]);
+        $sent = count($this->bot());
+        $this->say2('kak ada barang apa saja?');
+        $this->assertCount($sent, $this->bot());
+    }
+
+    public function test_after_the_order_a_product_question_is_answered_from_the_catalogue(): void
+    {
+        [, $owner] = $this->shop();
+        $this->orderPlaced($owner);
+        $calls = count($this->ai->calls);
+        $this->say('kak harga gas berapa ya sekarang?');
+        $this->assertSame("Harganya ya kak 😊\n• Gas Elpiji 3 kg (tabung) — Rp 22.000", $this->lastBot());
+        $this->assertSame([$calls, 0], [count($this->ai->calls), $this->intake()->followup_handovers]);
+    }
+
+    public function test_every_paused_or_stuck_chat_order_can_be_resumed_or_closed(): void
+    {
+        [, $owner] = $this->shop();
+        $order = $this->orderPlaced($owner);
+        $completed = $this->intake();
+        // A change request from before after-order mode (as stuck on the live system: no button worked)
+        $legacy = WaIntake::create([
+            'ulid' => (string) Str::ulid(), 'merchant_id' => $order->merchant_id, 'wa_account_id' => $completed->wa_account_id,
+            'wa_conversation_id' => $this->conversation()->id, 'order_id' => $order->id, 'wa_id' => self::CUSTOMER, 'status' => 'handed_over',
+            'started_by' => 'order_change', 'handover_reason' => 'order_change', 'salutation' => 'kak', 'items' => [], 'retries' => [],
+            'last_processed_message_id' => WaMessage::withoutGlobalScope(MerchantScope::class)->max('id'),
+        ]);
+        $row = $this->actingAs($owner)->getJson("/api/v1/whatsapp/intakes/{$legacy->ulid}")->assertOk()->json('data');
+        $this->assertSame([true, true], [$row['can_resume'], $row['can_cancel']]);
+        $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$legacy->ulid}/cancel")->assertOk();
+        $this->assertSame('cancelled', $legacy->fresh()->status);
+
+        // The follow-up after the order: "Stop following up", and back with "Resume bot"
+        $row = $this->actingAs($owner)->getJson("/api/v1/whatsapp/intakes/{$completed->ulid}")->assertOk()->json('data');
+        $this->assertSame([true, false], [$row['can_close_followup'], $row['can_cancel']]);
+        $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$completed->ulid}/close-followup")->assertOk()
+            ->assertJsonPath('data.followup.pause_reason', 'admin_closed')->assertJsonPath('data.can_resume', true);
+        $this->assertNotContains($completed->ulid, array_column($this->actingAs($owner)->getJson('/api/v1/whatsapp/intakes')->json('data.intakes'), 'id'));
+        $sent = count($this->bot());
+        $this->say('kak sampai mana?');
+        $this->assertCount($sent, $this->bot()); // the bot no longer answers about this order
+        $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$completed->ulid}/resume")->assertOk();
+        $this->assertStringContainsString('masih diproses', $this->lastBot());
     }
 
     /** A second customer number (another chat) */

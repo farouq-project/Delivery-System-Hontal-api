@@ -49,7 +49,8 @@ class WhatsAppIntakeController extends Controller
                 ->whereNotNull('order_id')->where('completed_at', '>=', now()->subDays(14))->orderByDesc('updated_at')->limit(100)->get();
             $open = DeliveryOrder::withoutGlobalScope(MerchantScope::class)->whereIn('id', $followUps->pluck('order_id'))
                 ->whereIn('status', WaIntake::FOLLOWUP_ORDER_STATUSES)->pluck('id')->flip();
-            $intakes = $intakes->concat($followUps->filter(fn (WaIntake $i) => isset($open[$i->order_id])))->sortByDesc('updated_at')->values();
+            $intakes = $intakes->concat($followUps->filter(fn (WaIntake $i) => isset($open[$i->order_id]) && $i->followup_pause_reason !== 'admin_closed'))
+                ->sortByDesc('updated_at')->values();
         }
 
         return response()->json(['data' => [
@@ -173,6 +174,13 @@ class WhatsAppIntakeController extends Controller
             app(IntakeScheduler::class)->nudge($resumed->fresh()); // reads what is waiting, after the natural delay
         }
         return $response;
+    }
+
+    /** "Stop following up": the bot no longer answers about this order */
+    public function closeFollowUp(Request $request, string $intake): JsonResponse
+    {
+        $i = $this->find($request, $intake);
+        return $this->act(fn () => $this->engine->closeFollowUp($i), $i);
     }
 
     public function cancel(Request $request, string $intake): JsonResponse
@@ -299,6 +307,10 @@ class WhatsAppIntakeController extends Controller
                 'ai_calls' => (int) $i->followup_ai_calls, 'ai_cap' => (int) (TenantWaSetting::forMerchant((int) $i->merchant_id)->intake_followup_ai_cap ?? 10),
             ] : null,
             'can_resume' => $i->status === 'handed_over' || ($i->status === 'completed' && $i->followupPaused()),
+            // Every state the admin can end: a chat order in progress or with the admin (cancel), or the follow-up after an order (close)
+            'can_cancel' => !in_array($i->status, WaIntake::CLOSED, true),
+            'can_close_followup' => $i->status === 'completed' && $order && in_array($order->status, WaIntake::FOLLOWUP_ORDER_STATUSES, true)
+                && $i->followup_pause_reason !== 'admin_closed',
             'ai' => ['calls' => $i->ai_calls, 'input_tokens' => $i->ai_input_tokens, 'cached_tokens' => $i->ai_cached_tokens,
                      'output_tokens' => $i->ai_output_tokens, 'cost_usd' => round((float) $i->ai_cost_usd, 6)],
             'last_customer_message_at' => $i->last_customer_message_at, 'reminded_at' => $i->reminded_at,
