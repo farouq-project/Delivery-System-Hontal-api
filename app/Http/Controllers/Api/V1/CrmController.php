@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api\V1;
 
 use App\Http\Controllers\Controller;
 use App\Models\Merchant;
+use App\Services\CrmFollowUpService;
 use App\Services\CustomerHabitService;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
@@ -11,13 +12,16 @@ use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 
 /**
- * Merchant CRM — customer buying habits (read-only).
+ * Merchant CRM — customer buying habits, and the "Follow up today" list built on them.
  */
 class CrmController extends Controller
 {
     private const CACHE_SECONDS = 600;
 
-    public function __construct(private readonly CustomerHabitService $habits) {}
+    public function __construct(
+        private readonly CustomerHabitService $habits,
+        private readonly CrmFollowUpService $followUps,
+    ) {}
 
     public function customerHabits(Request $request): JsonResponse
     {
@@ -25,18 +29,53 @@ class CrmController extends Controller
         if (!$mid) {
             return response()->json(['message' => 'No merchant context.'], 403);
         }
+        [, $data] = $this->habitsToday($mid, $request->boolean('refresh'));
 
+        return response()->json(['data' => $data]);
+    }
+
+    /** "Follow up today": due and overdue customers, with who ticked them off today */
+    public function followUps(Request $request): JsonResponse
+    {
+        $mid = $this->merchantId($request);
+        if (!$mid) {
+            return response()->json(['message' => 'No merchant context.'], 403);
+        }
+        [$today, $habits] = $this->habitsToday($mid, $request->boolean('refresh'));
+
+        return response()->json(['data' => $this->followUps->today($mid, $today, $habits)]);
+    }
+
+    /** Tick customers "OK" (followed up today), or untick them; "check all" sends every id on the list */
+    public function markFollowUps(Request $request): JsonResponse
+    {
+        $mid = $this->merchantId($request);
+        if (!$mid) {
+            return response()->json(['message' => 'No merchant context.'], 403);
+        }
+        $data = $request->validate([
+            'customer_ids'   => 'required|array|min:1|max:2000',
+            'customer_ids.*' => 'integer',
+            'done'           => 'required|boolean',
+        ]);
+        [$today, $habits] = $this->habitsToday($mid);
+        $this->followUps->mark($mid, $today, $habits, $data['customer_ids'], (bool) $data['done'], $request->user());
+
+        return response()->json(['data' => $this->followUps->today($mid, $today, $habits)]);
+    }
+
+    /** Today's habits in the merchant's time zone, cached for a few minutes (plain arrays only) */
+    private function habitsToday(int $mid, bool $refresh = false): array
+    {
         $tz    = Merchant::find($mid)?->timezone ?? config('app.timezone', 'Asia/Jakarta');
         $today = CarbonImmutable::now($tz)->startOfDay();
         $key   = "crm:customer-habits:{$mid}:{$today->toDateString()}";
 
-        if ($request->boolean('refresh')) {
+        if ($refresh) {
             Cache::forget($key);
         }
 
-        $data = Cache::remember($key, self::CACHE_SECONDS, fn() => $this->habits->forMerchant($mid, $today));
-
-        return response()->json(['data' => $data]);
+        return [$today, Cache::remember($key, self::CACHE_SECONDS, fn() => $this->habits->forMerchant($mid, $today))];
     }
 
     /** Same rule as Business Intelligence: super_admin / developer may pick a merchant. */

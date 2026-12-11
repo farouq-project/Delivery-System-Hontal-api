@@ -266,6 +266,8 @@ Route::prefix('v1')->group(function () {
         ->prefix('crm')
         ->group(function () {
             Route::get('customer-habits', [CrmController::class, 'customerHabits']);
+            Route::get('follow-ups',  [CrmController::class, 'followUps']);
+            Route::post('follow-ups', [CrmController::class, 'markFollowUps']);
         });
 
     // ─── BUSINESS INTELLIGENCE (Phase 4.1 — role-gated inside controller) ───
