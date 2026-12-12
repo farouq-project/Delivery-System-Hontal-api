@@ -57,6 +57,16 @@ class IntakeScheduler
         $this->schedule($intake, fn (?CarbonInterface $pending) => $pending && $pending->isFuture() ? $pending : $due, true);
     }
 
+    /**
+     * The admin replied from the WhatsApp app: the bot speaks no sooner than the end of their quiet
+     * window, and then reads what the customer wrote after the admin's last reply.
+     */
+    public function afterQuiet(WaIntake $intake, CarbonInterface $until, bool $nudge = false): void
+    {
+        $at = Carbon::parse($until)->addSeconds(5);
+        $this->schedule($intake, fn (?CarbonInterface $pending) => $pending && $pending->gt($at) ? $pending : $at, $nudge);
+    }
+
     /** No delay: due now, answered right after the HTTP response */
     private function now(WaIntake $intake, bool $nudge): void
     {

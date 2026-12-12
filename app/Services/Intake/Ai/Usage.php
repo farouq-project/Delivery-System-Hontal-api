@@ -16,10 +16,15 @@ final class Usage
         public readonly int $durationMs = 0,
     ) {}
 
-    /** USD for the tokens at the configured price per 1M (cached input is billed at its own rate) */
+    /**
+     * USD for the tokens at the configured price per 1M (cached input is billed at its own rate).
+     * Looked up in the price list directly: names like "gpt-5.4-mini" hold dots, which config()'s
+     * dot notation would read as nesting. A dated snapshot ("…-2026-03-17") uses its model's price.
+     */
     public static function cost(string $model, int $input, int $cached, int $output): float
     {
-        $prices = config("intake.ai.prices.{$model}") ?? config('intake.ai.prices.gpt-5-mini');
+        $list = (array) config('intake.ai.prices', []);
+        $prices = $list[$model] ?? $list[preg_replace('/-\d{4}-\d{2}-\d{2}$/', '', $model)] ?? $list['gpt-5-mini'];
         return round((($input - $cached) * $prices['input'] + $cached * $prices['cached'] + $output * $prices['output']) / 1_000_000, 6);
     }
 }

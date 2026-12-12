@@ -355,24 +355,32 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame($calls, count($this->ai->calls));
     }
 
-    public function test_an_item_without_a_catalogue_price_is_priced_by_the_admin(): void
+    public function test_an_item_without_a_catalogue_price_waits_silently_for_the_admins_price_and_the_bot_carries_on(): void
     {
         [, $owner] = $this->shop();
         $this->say('ada le minerale galon?');
         $this->ai->will($this->items(['catalogue_id' => null, 'text' => 'le minerale galon', 'quantity' => 2], ['catalogue_id' => 999999, 'text' => 'gas', 'quantity' => 1]));
         $this->startOrder($owner);
 
-        // The prices come before the address, so the admin is asked at once
+        // The prices come before the address, so the admin is asked at once; the customer gets no reply yet
         $intake = $this->intake();
         $this->assertSame(['awaiting_admin', 'price'], [$intake->status, $intake->admin_reason]);
         $this->assertSame([null, null], array_column($intake->items, 'unit_price')); // an id outside the catalogue is not trusted either
-        $this->assertStringContainsString('admin cek dulu ketersediaan dan harganya', $this->lastBot());
+        $this->assertSame([], $this->bot()); // no "admin kami yang lanjut bantu", not even the greeting
         $this->assertCount(1, $this->alerts('intake_price'));
+        $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason); // the 5- and 30-minute reminders
+        $this->ai->will(['intent' => 'smalltalk']);
+        $this->say('kak?');
+        $this->assertSame([], $this->bot()); // still with the admin: no "masih dicek" either
+        $this->assertSame('awaiting_admin', $this->intake()->status); // never paused: no Resume needed
 
         $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/prices", ['prices' => [0 => 0]])->assertStatus(422);
         $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/prices", ['prices' => [0 => 19000, 1 => 23000]])->assertOk();
         $this->assertStringContainsString('Le Minerale Galon × 2 — Rp 38.000', $this->lastBot());
         $this->assertStringContainsString("Total Rp 61.000 ya kak.\n\nMau dikirim ke alamat mana kak?", $this->lastBot());
+        $this->assertSame(0, WaMessage::withoutGlobalScope(MerchantScope::class)->where('attention_reason', WaMessage::BOT_UNKNOWN)->whereNull('resolved_at')->count()); // the admin acted: no more reminders
+        $this->worker(6 * 60);
+        $this->assertCount(0, $this->reminders());
 
         $this->shareLocation(-6.9150, 107.7000);
         $this->tap('loc:yes');
@@ -450,7 +458,7 @@ class WhatsAppIntakeTest extends TestCase
         $this->actingAs($admin)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/mark-paid")->assertStatus(422); // only once
     }
 
-    public function test_admin_replies_pause_the_bot_and_commands_start_resume_and_stop_it(): void
+    public function test_admin_replies_keep_the_bot_quiet_then_it_carries_on_and_commands_start_resume_and_stop_it(): void
     {
         [, $owner] = $this->shop(['unanswered_minutes' => 10]);
         $this->say('kak galon 2 ya');
@@ -461,23 +469,41 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame(['kak galon 2 ya'], $this->ai->calls[0]['messages']); // the order written before the command
         $this->assertStringContainsString('kirim lokasi', $this->lastBot());
 
-        $this->appReply('sebentar ya kak saya cek stoknya dulu'); // a normal reply: the admin takes over
-        $this->assertSame(['handed_over', 'admin_replied'], [$this->intake()->status, $this->intake()->handover_reason]);
+        // A normal reply: the admin is talking to the customer. The bot keeps quiet but never pauses (no Resume needed)
+        $this->appReply('sebentar ya kak saya cek stoknya dulu');
+        $this->assertSame(['collecting', null], [$this->intake()->status, $this->intake()->handover_reason]);
+        $this->assertTrue($this->intake()->quiet());
         $this->assertCount(0, $this->alerts('intake_handover')); // the admin is already there
         $sent = count($this->bot());
+        $calls = count($this->ai->calls);
 
         $this->say('ok kak, stoknya ada kan?');
-        $this->assertCount($sent, $this->bot()); // the bot stays quiet; the normal flow runs
+        $this->assertCount($sent, $this->bot()); // quiet; the normal flow runs
         $this->assertNotNull($this->conversation()->unanswered_since);
-
-        $this->appReply('stok ada kak, lanjut dibantu asisten kami ya #bot');
+        $this->appReply('stok ada kak'); // answered by the admin: the bot never reads that question
+        $this->shareLocation(-6.9150, 107.7000); // ...but it reads what came after the admin's last reply
+        $this->worker(5 * 60);
+        $this->assertCount($sent, $this->bot());
+        $this->worker(6 * 60); // 10 minutes after the admin's last reply
+        $this->assertCount($sent + 1, $this->bot());
+        $this->assertStringContainsString('Lokasinya di sini', $this->lastBot()); // carries on where it was
+        $this->assertCount($calls, $this->ai->calls);
         $this->assertSame('collecting', $this->intake()->status);
-        $this->assertStringContainsString('kirim lokasi', $this->lastBot()); // carries on where it was
+
+        // "#bot" ends the quiet window at once
+        $this->appReply('ditunggu ya kak');
+        $this->tap('loc:yes');
+        $this->assertCount($sent + 1, $this->bot());
+        $this->appReply('lanjut dibantu asisten kami ya #bot');
+        $this->assertFalse($this->intake()->quiet());
+        $this->assertNotNull($this->intake()->location_confirmed_at); // the tap was read
+        $this->assertGreaterThan($sent + 1, count($this->bot())); // and the next question asked
 
         $this->appReply('maaf kak, dibatalkan dulu ya #stop');
         $this->assertSame('cancelled', $this->intake()->status);
+        $before = count($this->bot());
         $this->say('halo?');
-        $this->assertCount($sent + 1, $this->bot());
+        $this->assertCount($before, $this->bot());
     }
 
     public function test_after_three_unclear_answers_to_the_same_question_the_admin_takes_over(): void
@@ -557,7 +583,7 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame(1, substr_count(implode("\n", $this->bot()), 'mau dilanjut'));
     }
 
-    public function test_the_monthly_ai_budget_hands_the_chat_to_the_admin(): void
+    public function test_a_spent_monthly_ai_budget_leaves_the_message_for_the_admin_and_the_bot_stays_on(): void
     {
         [$merchant, $owner] = $this->shop(['intake_ai_budget_usd' => 2]);
         AiUsageLog::create(['merchant_id' => $merchant->id, 'provider' => 'openai', 'model' => 'gpt-5-mini', 'purpose' => 'extract', 'cost_usd' => 2.0]);
@@ -565,27 +591,37 @@ class WhatsAppIntakeTest extends TestCase
         $this->startOrder($owner);
 
         $this->assertSame([], $this->ai->calls);
-        $this->assertSame(['handed_over', 'budget'], [$this->intake()->status, $this->intake()->handover_reason]);
-        $this->assertStringContainsString('admin kami yang lanjut bantu', $this->lastBot());
-        $this->assertStringContainsString('batas biaya AI bulan ini sudah tercapai', $this->alerts('intake_handover')->first()->body);
+        $this->assertSame(['collecting', null], [$this->intake()->status, $this->intake()->handover_reason]);
+        $this->assertSame([], $this->bot()); // no "admin kami yang lanjut bantu"
+        $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason); // the admins are reminded
+        $this->assertCount(0, $this->alerts('intake_handover'));
 
         // last month's spending does not count
         $this->travelTo(Carbon::parse('2027-01-02 10:00:00', 'Asia/Jakarta'));
         $this->assertEquals(0, AiUsageLog::spentThisMonth($merchant->id, 'Asia/Jakarta'));
     }
 
-    public function test_an_ai_failure_hands_over_and_is_logged(): void
+    public function test_an_ai_failure_leaves_the_message_for_the_admin_and_the_bot_reads_the_next_one(): void
     {
         [, $owner] = $this->shop();
         $this->say('pesan galon 2');
-        $this->ai->fails('OpenAI error 503: overloaded');
+        $this->ai->fails('OpenAI error 404: The model `gpt-5-mini` has been deprecated');
         $this->startOrder($owner);
 
-        $this->assertSame(['handed_over', 'ai_error'], [$this->intake()->status, $this->intake()->handover_reason]);
+        $this->assertSame(['collecting', null], [$this->intake()->status, $this->intake()->handover_reason]); // no hand-over
+        $this->assertSame([], $this->bot()); // no "admin kami yang lanjut bantu"
+        $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason);
         $log = AiUsageLog::withoutGlobalScope(MerchantScope::class)->firstOrFail();
         $this->assertFalse($log->success);
-        $this->assertStringContainsString('overloaded', $log->error);
-        $this->assertCount(1, $this->alerts('intake_handover'));
+        $this->assertStringContainsString('deprecated', $log->error);
+        $this->assertCount(0, $this->alerts('intake_handover'));
+        $this->worker(5 * 60 + 1);
+        $this->assertSame(['Pesan pelanggan belum dibalas (5 menit)'], $this->reminders()->all());
+
+        // The AI answers again: the customer's next message is read as usual
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 2]));
+        $this->say('galon 2 ya kak');
+        $this->assertSame(['kirim lokasi'], array_values(array_filter(['kirim lokasi'], fn ($w) => str_contains($this->lastBot(), $w))));
     }
 
     public function test_while_the_bot_works_it_answers_instead_of_the_other_replies_and_tracking_questions_still_get_the_link(): void

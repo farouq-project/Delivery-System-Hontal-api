@@ -17,11 +17,14 @@ return [
         'provider'         => env('INTAKE_AI_PROVIDER', 'openai'),
         'api_key'          => env('OPENAI_API_KEY'),
         'base_url'         => env('OPENAI_BASE_URL', 'https://api.openai.com/v1'),
-        'model'            => env('INTAKE_AI_MODEL', 'gpt-5-mini'),
+        // gpt-5-mini was shut down by OpenAI on 11 Dec 2026 (every call returned 404)
+        'model'            => env('INTAKE_AI_MODEL', 'gpt-5.4-mini'),
         'reasoning_effort' => env('INTAKE_AI_REASONING', 'low'),
         'timeout'          => (int) env('INTAKE_AI_TIMEOUT', 45),
         // USD per 1M tokens: input, cached input, output (reasoning tokens are billed as output)
         'prices' => [
+            'gpt-5.4-mini'  => ['input' => 0.75, 'cached' => 0.075, 'output' => 4.50],
+            'gpt-6.1-terra' => ['input' => 1.00, 'cached' => 0.05, 'output' => 5.00],
             'gpt-5-mini' => ['input' => 0.25, 'cached' => 0.025, 'output' => 2.00],
             'gpt-5-nano' => ['input' => 0.05, 'cached' => 0.005, 'output' => 0.40],
             'gpt-5'      => ['input' => 1.25, 'cached' => 0.125, 'output' => 10.00],

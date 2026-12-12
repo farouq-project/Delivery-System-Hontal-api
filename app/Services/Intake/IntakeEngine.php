@@ -120,6 +120,7 @@ class IntakeEngine
     private bool $said = false;     // the bot already sent something
     private ?string $asked = null;  // the question already asked in this run
     private ?string $prefix = null; // the greeting, put in front of the first message
+    private ?WaMessage $lastMessage = null; // the customer's latest text read in this run
     private int $firstNew = PHP_INT_MAX; // the first new customer message of this run
 
     /** @var array<int, IntakeCatalogue> */
@@ -308,6 +309,10 @@ class IntakeEngine
             $intake->update(['status' => 'handed_over', 'handover_reason' => 'switched_off', 'pending_question' => null]);
             return;
         }
+        if ($intake->quiet()) {
+            $this->scheduler->afterQuiet($intake, $intake->followup_quiet_until, $nudge); // the admin is replying: after their window
+            return;
+        }
         $this->fresh();
         $this->prefix = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $intake->id)->where('event', 'intake_bot')->exists()
             ? null : $this->replies($intake)->hello(); // replaced by the full greeting when the first question is "what to order"
@@ -400,6 +405,7 @@ class IntakeEngine
     private function text(WaIntake $intake, string $text, ?WaMessage $last): void
     {
         $this->heard = true;
+        $this->lastMessage = $last ?? $this->lastMessage;
         $text = trim($text);
         if ($text === '') {
             return;
@@ -929,11 +935,18 @@ class IntakeEngine
         }
     }
 
-    /** An unpriced item or a location outside the radius: the admin decides, the customer is told */
+    /**
+     * The admin decides. A location outside the radius: the customer is told. An item with no
+     * catalogue price (not in the products, or the model was unsure): no reply; the admins get an
+     * alert now and the 5- and 30-minute reminders, and the bot carries on by itself once the
+     * admin prices it (or the customer changes the order to products it knows).
+     */
     private function waitForAdmin(WaIntake $intake, string $reason): void
     {
         if ($intake->status === 'awaiting_admin' && $intake->admin_reason === $reason) {
-            if ($this->heard && !$this->said) {
+            if ($reason === 'price') {
+                $this->quiet = true; // still with the admin: nothing to say
+            } elseif ($this->heard && !$this->said) {
                 $this->hold($intake);
             }
             return;
@@ -948,8 +961,12 @@ class IntakeEngine
             return;
         }
         $names = collect($intake->items)->filter(fn ($it) => $it['unit_price'] === null)->pluck('name')->all();
-        $this->say($intake, $r->needsPrice($names));
-        $this->alert($intake, 'intake_price', 'Harga barang perlu diisi', 'belum ada harga di katalog untuk: ' . implode(', ', $names) . '. Isi harganya di Pesanan Chat.');
+        $this->quiet = true;
+        if ($this->lastMessage) {
+            $this->leaveForAdmin($this->lastMessage);
+        }
+        $this->alert($intake, 'intake_price', 'Barang belum ada di katalog',
+            'belum ada harga di katalog untuk: ' . implode(', ', $names) . '. Bot belum membalas pelanggan: isi harganya di Pesanan Chat (bot lanjut sendiri) atau balas langsung.');
     }
 
     /** "Still being checked", at most every 15 minutes */
@@ -1283,8 +1300,12 @@ class IntakeEngine
         // The model reads the rest, within the order's limit
         $r = $this->replies($intake);
         $cap = max(1, (int) ($settings->intake_followup_ai_cap ?? 10));
-        if ($intake->followup_ai_calls >= $cap || $this->overBudget((int) $intake->merchant_id)) {
-            $this->followUpHandover($intake, $order, $intake->followup_ai_calls >= $cap ? 'ai_cap' : 'budget', null, $text, $texts->last());
+        if ($intake->followup_ai_calls >= $cap) {
+            $this->followUpHandover($intake, $order, 'ai_cap', null, $text, $texts->last());
+            return;
+        }
+        if ($this->overBudget((int) $intake->merchant_id)) {
+            $this->leaveForAdmin($texts->last()); // this month's AI budget is spent: no reply, the admins are reminded
             return;
         }
         $intake->update(['followup_ai_calls' => $intake->followup_ai_calls + 1]);
@@ -1295,7 +1316,7 @@ class IntakeEngine
         } catch (AiException $e) {
             Log::warning('[WA INTAKE] AI failed after the order', ['intake_id' => $intake->id, 'error' => $e->getMessage()]);
             $this->logUsage((int) $intake->merchant_id, $intake, $e->usage, $provider, $model, 'followup', $e->getMessage());
-            $this->followUpHandover($intake, $order, 'ai_error', null, $text, $texts->last());
+            $this->leaveForAdmin($texts->last()); // no reply, the admins are reminded; the bot stays on
             return;
         }
         $this->logUsage((int) $intake->merchant_id, $intake, $x->usage, $provider, $model, 'followup');
@@ -1483,8 +1504,10 @@ class IntakeEngine
     /**
      * A reply the admin sent from the WhatsApp Business app: "#order" (inside a sentence) starts an
      * intake, "#bot" resumes a paused one, "#stop" cancels it (after the order: pauses the bot in
-     * the chat); any other reply pauses a chat order being taken, and after an order keeps the bot
-     * quiet in the chat for 10 minutes.
+     * the chat); any other reply keeps the bot quiet in the chat for 10 minutes, both while a chat
+     * order is taken and after an order. While taking an order the bot then carries on by itself:
+     * it never answers what the admin answered, and reads what the customer wrote after the
+     * admin's last reply once the 10 minutes are over (no Resume needed; "#bot" ends them early).
      */
     public function appReply(WaConversation $conversation, WaMessage $echo): ?int
     {
@@ -1507,6 +1530,10 @@ class IntakeEngine
         }
         if ($command !== null) {
             if ($intake?->isOpen()) {
+                if ($command === 'bot' && $intake->quiet()) {
+                    $intake->update(['followup_quiet_until' => null]);
+                    return $intake->id; // quiet no more: the bot answers what came after the admin's reply
+                }
                 return null; // already running
             }
             if ($command === 'bot' && ($intake?->status === 'handed_over' || $followUp?->followupPaused())) {
@@ -1520,7 +1547,12 @@ class IntakeEngine
             }
         }
         if ($intake?->isOpen()) {
-            $this->handover($intake, 'admin_replied', false); // the admin is talking to this customer
+            // The admin is talking to this customer: the bot keeps quiet, and skips what they answered
+            $until = now()->addMinutes(self::ADMIN_QUIET_MINUTES);
+            $answered = (int) WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)
+                ->where('direction', 'inbound')->where('id', '<', $echo->id)->max('id');
+            $intake->update(['followup_quiet_until' => $until, 'last_processed_message_id' => max((int) $intake->last_processed_message_id, $answered)]);
+            $this->scheduler->afterQuiet($intake, $until);
         } elseif ($followUp && !$followUp->followup_paused_at) {
             // After the order: the admin's reply answers the customer; the bot keeps quiet meanwhile
             $followUp->update(['followup_quiet_until' => now()->addMinutes(self::ADMIN_QUIET_MINUTES), 'reply_due_at' => null]);
@@ -1580,7 +1612,7 @@ class IntakeEngine
     private function reopen(WaIntake $intake): void
     {
         $intake->update([
-            'status' => 'collecting', 'handover_reason' => null,
+            'status' => 'collecting', 'handover_reason' => null, 'followup_quiet_until' => null,
             'retries' => array_intersect_key($intake->retries ?? [], ['saved_offer' => 1, 'breakdown' => 1]),
             'last_processed_message_id' => max((int) $intake->last_processed_message_id, $this->answeredUpTo($intake)),
         ]);
@@ -1677,7 +1709,8 @@ class IntakeEngine
     private function continueAfterAdmin(WaIntake $intake, string $reason): void
     {
         if ($intake->status === 'awaiting_admin' && $intake->admin_reason === $reason) {
-            $intake->update(['status' => 'collecting', 'admin_reason' => null]);
+            $intake->update(['status' => 'collecting', 'admin_reason' => null, 'followup_quiet_until' => null]);
+            WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id)?->resolveQuestions('admin');
             $this->scheduler->nudge($intake); // the bot goes on: next question or the summary
         }
     }
@@ -1739,7 +1772,7 @@ class IntakeEngine
         }
         if ($what === 'remind') {
             $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
-            if (!$intake->reminded_at && $conversation?->windowOpen()) {
+            if (!$intake->reminded_at && $conversation?->windowOpen() && !$intake->quiet()) {
                 $intake->update(['reminded_at' => now()]);
                 $this->say($intake, $this->replies($intake)->reminder());
             }
@@ -1754,10 +1787,15 @@ class IntakeEngine
 
     // ───────────────────────────── AI ─────────────────────────────
 
+    /**
+     * The model reads the customer's words. When it cannot (AI unreachable, or this month's AI budget
+     * spent), the bot stays on but says nothing: the message waits for an admin with the 5- and
+     * 30-minute reminders, and the bot reads the customer's next message as usual.
+     */
     private function extract(WaIntake $intake, array $texts): ?Extraction
     {
         if ($this->overBudget((int) $intake->merchant_id)) {
-            $this->handover($intake, 'budget');
+            $this->unread($intake, 'budget');
             return null;
         }
         [$provider, $model] = $this->ai->name();
@@ -1766,11 +1804,21 @@ class IntakeEngine
         } catch (AiException $e) {
             Log::warning('[WA INTAKE] AI failed', ['intake_id' => $intake->id, 'error' => $e->getMessage()]);
             $this->logUsage((int) $intake->merchant_id, $intake, $e->usage, $provider, $model, 'extract', $e->getMessage());
-            $this->handover($intake, 'ai_error');
+            $this->unread($intake, 'ai_error');
             return null;
         }
         $this->logUsage((int) $intake->merchant_id, $intake, $x->usage, $provider, $model, 'extract');
         return $x;
+    }
+
+    /** The customer's message could not be read: no reply, it waits for an admin */
+    private function unread(WaIntake $intake, string $why): void
+    {
+        Log::info('[WA INTAKE] message left for the admin', ['intake_id' => $intake->id, 'reason' => $why]);
+        $this->quiet = true;
+        if ($this->lastMessage) {
+            $this->leaveForAdmin($this->lastMessage);
+        }
     }
 
     private function input(int $merchantId, ?WaIntake $intake, Collection $history, array $texts): array
@@ -1854,7 +1902,7 @@ class IntakeEngine
     private function fresh(): void
     {
         $this->heard = $this->changed = $this->chatty = $this->quiet = $this->said = false;
-        $this->asked = $this->prefix = null;
+        $this->asked = $this->prefix = $this->lastMessage = null;
         $this->firstNew = PHP_INT_MAX;
     }
 

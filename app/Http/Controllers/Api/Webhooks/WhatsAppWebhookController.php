@@ -182,12 +182,16 @@ class WhatsAppWebhookController extends Controller
             }
             if ($intake = $this->openIntake($account, $conversation)) {
                 $message->update(['wa_intake_id' => $intake->id]);
-                try {
-                    app(IntakeScheduler::class)->customerWrote($intake, $message); // answered after a natural delay
-                } catch (\Throwable $e) {
-                    report($e);
+                if (!$intake->quiet()) {
+                    try {
+                        app(IntakeScheduler::class)->customerWrote($intake, $message); // answered after a natural delay
+                    } catch (\Throwable $e) {
+                        report($e);
+                    }
+                    continue;
                 }
-                continue;
+                // The admin is replying from the WhatsApp app: the usual unanswered flow now; the bot
+                // reads it when the admin's quiet window ends (unless the admin answers it first)
             }
 
             if ($this->followUp($conversation, $message)) {
@@ -294,7 +298,7 @@ class WhatsAppWebhookController extends Controller
             $conversation->resolveQuestions('app_reply');
 
             try {
-                // Order via chat: "#order" starts the bot, "#bot" resumes it, "#stop" cancels; any other reply pauses it
+                // Order via chat: "#order" starts the bot, "#bot" resumes it, "#stop" cancels; any other reply keeps it quiet 10 minutes
                 if ($intakeId = app(IntakeEngine::class)->appReply($conversation, $echo)) {
                     app(IntakeScheduler::class)->nudge(WaIntake::withoutGlobalScope(MerchantScope::class)->findOrFail($intakeId));
                 }
