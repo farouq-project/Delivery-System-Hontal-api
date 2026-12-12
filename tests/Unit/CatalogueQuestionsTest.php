@@ -24,7 +24,8 @@ class CatalogueQuestionsTest extends TestCase
     public function test_the_product_list(): void
     {
         foreach (['ada barang apa saja?', 'kak yang ready produk apa', 'jual apa aja kak?', 'produk apa aja yang ready?', 'minta daftar harga dong',
-                  'ada apa aja kak stoknya?', 'kak katalognya ada?', 'brg apa aj yg ready'] as $text) {
+                  'ada apa aja kak stoknya?', 'kak katalognya ada?', 'brg apa aj yg ready', 'Ooh baik kak, adanya apa aja kak?',
+                  'oke kak, terus jual apa aja?'] as $text) {
             $this->assertSame(['kind' => 'list', 'ids' => []], $this->detect($text), $text);
         }
     }

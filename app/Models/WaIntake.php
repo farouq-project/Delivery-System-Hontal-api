@@ -93,19 +93,10 @@ class WaIntake extends Model
             ->whereNotIn('status', self::CLOSED)->latest('id')->first();
     }
 
-    /** The bot is not answering this chat after the order (paused, or quiet while the admin replies) */
+    /** The bot is not answering this chat after the order (paused; or quiet, from before 13 Dec 2026) */
     public function followupPaused(): bool
     {
-        return $this->followup_paused_at !== null || $this->quiet();
-    }
-
-    /**
-     * The admin replied from the WhatsApp Business app a moment ago: the bot keeps quiet in the chat
-     * until followup_quiet_until (used both while taking an order and after it)
-     */
-    public function quiet(): bool
-    {
-        return $this->followup_quiet_until !== null && $this->followup_quiet_until->isFuture();
+        return $this->followup_paused_at !== null || ($this->followup_quiet_until && $this->followup_quiet_until->isFuture());
     }
 
     public function conversation()

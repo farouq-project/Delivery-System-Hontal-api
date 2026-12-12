@@ -458,7 +458,7 @@ class WhatsAppIntakeTest extends TestCase
         $this->actingAs($admin)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/mark-paid")->assertStatus(422); // only once
     }
 
-    public function test_admin_replies_keep_the_bot_quiet_then_it_carries_on_and_commands_start_resume_and_stop_it(): void
+    public function test_admin_replies_answer_what_came_before_and_the_bot_goes_on_and_commands_start_and_stop_it(): void
     {
         [, $owner] = $this->shop(['unanswered_minutes' => 10]);
         $this->say('kak galon 2 ya');
@@ -469,41 +469,79 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame(['kak galon 2 ya'], $this->ai->calls[0]['messages']); // the order written before the command
         $this->assertStringContainsString('kirim lokasi', $this->lastBot());
 
-        // A normal reply: the admin is talking to the customer. The bot keeps quiet but never pauses (no Resume needed)
+        // A normal reply: no pause, no quiet window, no Resume needed
         $this->appReply('sebentar ya kak saya cek stoknya dulu');
         $this->assertSame(['collecting', null], [$this->intake()->status, $this->intake()->handover_reason]);
-        $this->assertTrue($this->intake()->quiet());
         $this->assertCount(0, $this->alerts('intake_handover')); // the admin is already there
         $sent = count($this->bot());
-        $calls = count($this->ai->calls);
 
-        $this->say('ok kak, stoknya ada kan?');
-        $this->assertCount($sent, $this->bot()); // quiet; the normal flow runs
-        $this->assertNotNull($this->conversation()->unanswered_since);
-        $this->appReply('stok ada kak'); // answered by the admin: the bot never reads that question
-        $this->shareLocation(-6.9150, 107.7000); // ...but it reads what came after the admin's last reply
-        $this->worker(5 * 60);
-        $this->assertCount($sent, $this->bot());
-        $this->worker(6 * 60); // 10 minutes after the admin's last reply
+        // The customer's next message is answered as usual, straight away
+        $this->shareLocation(-6.9150, 107.7000);
         $this->assertCount($sent + 1, $this->bot());
-        $this->assertStringContainsString('Lokasinya di sini', $this->lastBot()); // carries on where it was
-        $this->assertCount($calls, $this->ai->calls);
-        $this->assertSame('collecting', $this->intake()->status);
-
-        // "#bot" ends the quiet window at once
-        $this->appReply('ditunggu ya kak');
-        $this->tap('loc:yes');
-        $this->assertCount($sent + 1, $this->bot());
-        $this->appReply('lanjut dibantu asisten kami ya #bot');
-        $this->assertFalse($this->intake()->quiet());
-        $this->assertNotNull($this->intake()->location_confirmed_at); // the tap was read
-        $this->assertGreaterThan($sent + 1, count($this->bot())); // and the next question asked
+        $this->assertStringContainsString('Lokasinya di sini', $this->lastBot());
 
         $this->appReply('maaf kak, dibatalkan dulu ya #stop');
         $this->assertSame('cancelled', $this->intake()->status);
         $before = count($this->bot());
         $this->say('halo?');
         $this->assertCount($before, $this->bot());
+    }
+
+    public function test_the_bot_never_answers_what_the_admin_answered_and_handles_the_next_message(): void
+    {
+        [, $owner] = $this->shop(['intake_reply_delay_min' => 120, 'intake_reply_delay_max' => 120]);
+        $this->say('Pagi kak');
+        $this->startOrder($owner);
+        $this->worker(3 * 60);
+        $this->assertStringContainsString('Mau pesan apa', $this->lastBot());
+        $sent = count($this->bot());
+        $calls = count($this->ai->calls);
+
+        // Something the bot cannot read: no reply, it waits for the admin
+        $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
+        $this->say('Kalau rokok ada kak?');
+        $this->worker(3 * 60);
+        $this->assertCount($sent, $this->bot());
+        $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason);
+
+        // The admin answers from the WhatsApp app; meanwhile the customer had written again
+        $this->say('kak?'); // (no model answer queued: it must never be read)
+        $this->appReply('Maaf kak ga ada 😊🙏 Mau pesan yang lain kak?');
+        $this->worker(3 * 60);
+        $this->assertCount($sent, $this->bot()); // "kak?" was answered by the admin: the bot never reads it
+        $this->assertSame($calls + 1, count($this->ai->calls));
+
+        // Then the bot handles the customer again at once (after its usual delay): no quiet window
+        $this->say('Ooh baik kak, adanya apa aja kak?');
+        $this->worker(3 * 60);
+        $this->assertCount($sent + 1, $this->bot());
+        $this->assertStringContainsString('Aqua Galon 19L (galon) — Rp 20.000', $this->lastBot());
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => null]));
+        $this->say('Mau pesan galon bisa kak?');
+        $this->worker(3 * 60);
+        $this->assertStringContainsString('Untuk Aqua Galon 19L (galon), berapa jumlahnya', $this->lastBot());
+        $this->assertSame('collecting', $this->intake()->status);
+    }
+
+    public function test_several_messages_read_together_get_the_product_list_and_the_order_is_read(): void
+    {
+        [, $owner] = $this->shop(['intake_reply_delay_min' => 120, 'intake_reply_delay_max' => 120]);
+        $this->say('Pagi kak');
+        $this->startOrder($owner);
+        $this->worker(3 * 60);
+        $sent = count($this->bot());
+
+        $this->say('Ooh baik kak, adanya apa aja kak?');
+        $this->say('Ada produk apa aja kak?');
+        $this->ai->will($this->items(['catalogue_id' => $this->gas, 'text' => 'gas', 'quantity' => null]));
+        $this->say('Mau pesan gas bisa kak?');
+        $this->worker(3 * 60);
+
+        $this->assertSame(['Mau pesan gas bisa kak?'], last($this->ai->calls)['messages']); // only the order goes to the model
+        $new = array_slice($this->bot(), $sent);
+        $this->assertCount(2, $new);
+        $this->assertStringContainsString('Gas Elpiji 3 kg (tabung) — Rp 22.000', $new[0]); // the list, once
+        $this->assertStringContainsString('Untuk Gas Elpiji 3 kg (tabung), berapa jumlahnya', $new[1]);
     }
 
     public function test_after_three_unclear_answers_to_the_same_question_the_admin_takes_over(): void
@@ -1022,24 +1060,23 @@ class WhatsAppIntakeTest extends TestCase
         $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/resume")->assertStatus(422); // not paused any more
     }
 
-    public function test_an_admin_reply_from_the_app_keeps_the_bot_quiet_for_ten_minutes(): void
+    public function test_after_the_order_an_admin_reply_answers_what_came_before_and_the_bot_answers_the_next_message(): void
     {
-        [, $owner] = $this->shop();
+        [$merchant, $owner] = $this->shop();
         $this->orderPlaced($owner);
-        $this->appReply('Iya kak, pesanannya kami siapkan dulu ya'); // the admin talks from the app: the bot keeps quiet 10 minutes
+        \App\Models\TenantWaSetting::forMerchant($merchant->id)->update(['intake_reply_delay_min' => 120, 'intake_reply_delay_max' => 120]);
         $sent = count($this->bot());
 
         $this->say('oke kak, kira2 jam berapa sampai?');
-        $this->assertCount($sent, $this->bot());
-        $this->assertNotNull($this->conversation()->fresh()->unanswered_since); // waits for the admin
-        $this->appReply('Sekitar jam 2 kak'); // counts as an answer
+        $this->appReply('Sekitar jam 2 kak'); // the admin answered it before the bot did
+        $this->worker(3 * 60);
+        $this->assertCount($sent, $this->bot()); // never answered twice
         $this->assertNull($this->conversation()->fresh()->unanswered_since);
-        $this->travel(11)->minutes();
-        $this->say('kak sampai mana ya?');
-        $this->assertCount($sent + 1, $this->bot()); // answers the new message, not the one the admin had
+
+        $this->say('kak sampai mana ya?'); // straight after: no quiet window
+        $this->worker(3 * 60);
+        $this->assertCount($sent + 1, $this->bot());
         $this->assertStringContainsString('masih diproses', $this->lastBot());
-        $this->assertSame(1, WaMessage::withoutGlobalScope(MerchantScope::class)->where('event', 'intake_bot')
-            ->where('created_at', '>=', now()->subMinute())->count());
     }
 
     public function test_after_the_order_the_model_is_used_at_most_the_merchants_limit(): void

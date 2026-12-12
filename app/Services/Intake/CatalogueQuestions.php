@@ -32,6 +32,9 @@ final class CatalogueQuestions
         'katalog', 'menu', 'lagi', 'lg', 'kosong', 'habis', 'masi', 'apakah', 'gimana', 'gmn', 'info', 'infonya', 'mohon', 'tolong', 'dan', 'sama',
         'atau', 'nih', 'halo', 'hai', 'permisi', 'p', 'pagi', 'siang', 'sore', 'malam',
         'minta', 'mintak', 'kasih', 'kasi', 'liat', 'lihat', 'tau', 'tahu', 'cek', 'share', 'kirimin', 'infoin', 'dulu', 'dl', 'aku', 'saya', 'sy',
+        // acknowledgements before the question: "ooh baik kak, adanya apa aja?"
+        'oh', 'ooh', 'oo', 'ohh', 'baik', 'oke', 'ok', 'okay', 'okey', 'sip', 'siap', 'wah', 'hmm', 'terus', 'trus', 'jadi', 'emang', 'memang',
+        'gitu', 'begitu', 'kakak', 'makasih', 'terima', 'yaudah', 'yasudah',
     ];
 
     private const UNIT_WORDS = ['kg', 'gr', 'g', 'ml', 'l', 'liter', 'pcs', 'pc', 'tray', 'galon', 'tabung', 'dus', 'pack', 'karung', 'bungkus', 'pouch', 'botol'];

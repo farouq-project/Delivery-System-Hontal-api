@@ -105,9 +105,6 @@ class IntakeEngine
     /** After-order mode: the bot pauses in the chat after more hand-overs than this for one order */
     public const FOLLOWUP_MAX_HANDOVERS = 3;
 
-    /** After an admin reply from the WhatsApp Business app the bot stays quiet this long */
-    public const ADMIN_QUIET_MINUTES = 10;
-
     /** Words that make a "where is my order?" message more than a status question (the model reads it) */
     private const CHANGE_WORDS = ['tambah', 'nambah', 'ganti', 'ubah', 'batal', 'cancel', 'kurang', 'kurangi', 'jadi', 'besok', 'lusa',
                                   'alamat', 'pindah', 'gak', 'ga', 'nggak', 'tidak', 'jangan', 'sekalian'];
@@ -309,10 +306,6 @@ class IntakeEngine
             $intake->update(['status' => 'handed_over', 'handover_reason' => 'switched_off', 'pending_question' => null]);
             return;
         }
-        if ($intake->quiet()) {
-            $this->scheduler->afterQuiet($intake, $intake->followup_quiet_until, $nudge); // the admin is replying: after their window
-            return;
-        }
         $this->fresh();
         $this->prefix = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $intake->id)->where('event', 'intake_bot')->exists()
             ? null : $this->replies($intake)->hello(); // replaced by the full greeting when the first question is "what to order"
@@ -430,6 +423,10 @@ class IntakeEngine
         }
         if ($this->catalogueAnswer($intake, $text, !($intake->items ?? []))) {
             return; // "ada barang apa saja?", "harga galon berapa?": from the merchant's data
+        }
+        $text = $this->catalogueLines($intake, $text);
+        if ($text === '') {
+            return;
         }
         if (Openers::only($text)) {
             $this->chatty = true; // "halo kak mau pesan bisa?": the bot asks what to order (or its question again)
@@ -1436,6 +1433,37 @@ class IntakeEngine
     }
 
     /**
+     * Several customer messages read together ("adanya apa aja kak?" + "ada produk apa aja?" + "mau
+     * pesan susu bisa kak?"): a product question among them is answered from the catalogue (once:
+     * the full list when it was asked for), and the other messages are read as usual. Returns what
+     * is left to read; '' when nothing is (then the answer also asks what to order, as for one
+     * question alone).
+     */
+    private function catalogueLines(WaIntake $intake, string $text): string
+    {
+        $lines = array_values(array_filter(array_map('trim', preg_split('/\R/u', $text)), fn ($l) => $l !== ''));
+        $catalogue = $this->catalogue($intake);
+        if (count($lines) < 2 || $catalogue->isEmpty()) {
+            return $text;
+        }
+        $questions = $rest = [];
+        foreach ($lines as $line) {
+            if ($q = CatalogueQuestions::detect($line, $catalogue->entries())) {
+                $questions[] = ['line' => $line, 'kind' => $q['kind']];
+            } else {
+                $rest[] = $line;
+            }
+        }
+        if (!$questions) {
+            return $text;
+        }
+        $asked = collect($questions)->firstWhere('kind', CatalogueQuestions::LIST) ?? last($questions);
+        $left = array_values(array_filter($rest, fn ($l) => Pleasantries::needsReply('text', $l) && !Openers::only($l)));
+        $this->catalogueAnswer($intake, $asked['line'], !$left && !($intake->items ?? []));
+        return $left ? implode("\n", $left) : '';
+    }
+
+    /**
      * A customer with no chat order asks about the products: the answer, and a chat order starts
      * (the bot then waits for what they want). Only where the bot is on and not paused in the chat.
      */
@@ -1504,10 +1532,9 @@ class IntakeEngine
     /**
      * A reply the admin sent from the WhatsApp Business app: "#order" (inside a sentence) starts an
      * intake, "#bot" resumes a paused one, "#stop" cancels it (after the order: pauses the bot in
-     * the chat); any other reply keeps the bot quiet in the chat for 10 minutes, both while a chat
-     * order is taken and after an order. While taking an order the bot then carries on by itself:
-     * it never answers what the admin answered, and reads what the customer wrote after the
-     * admin's last reply once the 10 minutes are over (no Resume needed; "#bot" ends them early).
+     * the chat). Any other reply answers what the customer wrote before it: the bot never reads
+     * that, and goes on as usual with the customer's next messages, while an order is taken and
+     * after it (no pause, no Resume needed). What it cannot read still waits for the admin.
      */
     public function appReply(WaConversation $conversation, WaMessage $echo): ?int
     {
@@ -1530,10 +1557,6 @@ class IntakeEngine
         }
         if ($command !== null) {
             if ($intake?->isOpen()) {
-                if ($command === 'bot' && $intake->quiet()) {
-                    $intake->update(['followup_quiet_until' => null]);
-                    return $intake->id; // quiet no more: the bot answers what came after the admin's reply
-                }
                 return null; // already running
             }
             if ($command === 'bot' && ($intake?->status === 'handed_over' || $followUp?->followupPaused())) {
@@ -1546,16 +1569,13 @@ class IntakeEngine
                 return null;
             }
         }
-        if ($intake?->isOpen()) {
-            // The admin is talking to this customer: the bot keeps quiet, and skips what they answered
-            $until = now()->addMinutes(self::ADMIN_QUIET_MINUTES);
+        $target = $intake?->isOpen() ? $intake : ($followUp && !$followUp->followup_paused_at ? $followUp : null);
+        if ($target) {
+            // The admin answered what the customer wrote so far: never read by the bot (also not a
+            // reply about to go out); the customer's next message is answered as usual
             $answered = (int) WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)
                 ->where('direction', 'inbound')->where('id', '<', $echo->id)->max('id');
-            $intake->update(['followup_quiet_until' => $until, 'last_processed_message_id' => max((int) $intake->last_processed_message_id, $answered)]);
-            $this->scheduler->afterQuiet($intake, $until);
-        } elseif ($followUp && !$followUp->followup_paused_at) {
-            // After the order: the admin's reply answers the customer; the bot keeps quiet meanwhile
-            $followUp->update(['followup_quiet_until' => now()->addMinutes(self::ADMIN_QUIET_MINUTES), 'reply_due_at' => null]);
+            $target->update(['last_processed_message_id' => max((int) $target->last_processed_message_id, $answered), 'followup_quiet_until' => null]);
         }
         return null;
     }
@@ -1772,7 +1792,7 @@ class IntakeEngine
         }
         if ($what === 'remind') {
             $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
-            if (!$intake->reminded_at && $conversation?->windowOpen() && !$intake->quiet()) {
+            if (!$intake->reminded_at && $conversation?->windowOpen()) {
                 $intake->update(['reminded_at' => now()]);
                 $this->say($intake, $this->replies($intake)->reminder());
             }
