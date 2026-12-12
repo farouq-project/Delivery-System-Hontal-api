@@ -25,7 +25,7 @@ class BillingInvoice extends Model
     protected $fillable = [
         'number', 'merchant_id', 'agreement_id', 'type', 'period', 'period_start', 'period_end', 'status', 'active_slot',
         'merchant_name', 'commission_rate', 'eligible_orders', 'eligible_amount', 'cancelled_orders', 'excluded_orders',
-        'amount_due', 'payment_instructions', 'issued_at', 'issued_by', 'client_reference', 'client_reported_at',
+        'amount_due', 'bank_name', 'bank_account_holder', 'bank_account_number', 'payment_instructions', 'issued_at', 'issued_by', 'client_reference', 'client_reported_at',
         'paid_on', 'paid_reference', 'verified_at', 'verified_by', 'voided_at', 'voided_by', 'void_reason',
         'replaces_invoice_id',
     ];

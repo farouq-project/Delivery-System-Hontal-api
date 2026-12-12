@@ -10,6 +10,7 @@ use App\Models\MerchantCluster;
 use App\Models\MerchantSetting;
 use App\Services\Billing\AgreementService;
 use App\Services\CustomerDomainRebuildService;
+use App\Services\FeatureManager;
 use App\Services\Geocoding\GoogleGeocodingService;
 use App\Services\GoogleMapsLinkService;
 use App\Services\LocationService;
@@ -436,11 +437,17 @@ class CustomerController extends Controller
 
     public function import(Request $request)
     {
+        $merchantId = $request->user()->merchant_id;
+
+        // Hidden by default: Hontal turns the import on for a merchant during onboarding (Delivery Billing), and the
+        // customer baseline lock turns it off again
+        if (!$merchantId || !app(FeatureManager::class)->isEnabled($merchantId, AgreementService::IMPORT_FEATURE)) {
+            return response()->json(['message' => 'Customer import is turned off for your account. Hontal turns it on during onboarding.'], 403);
+        }
+
         $request->validate([
             'file' => 'required|file|mimes:xlsx,xls,csv|max:5120',
         ]);
-
-        $merchantId = $request->user()->merchant_id;
 
         $spreadsheet = IOFactory::load($request->file('file')->getRealPath());
         $rows = $spreadsheet->getActiveSheet()->toArray(null, true, true, false);

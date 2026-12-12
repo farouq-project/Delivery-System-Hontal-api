@@ -20,18 +20,39 @@ use Illuminate\Validation\ValidationException;
  */
 class InvoiceService
 {
-    public const PAYMENT_SETTING = 'billing_payment_instructions';
+    /** Hontal's bank account and payment note: one central setting each (Delivery Billing → Payment details) */
+    public const SETTINGS = [
+        'bank_name'           => 'billing_bank_name',
+        'bank_account_holder' => 'billing_bank_account_holder',
+        'bank_account_number' => 'billing_bank_account_number',
+        'payment_note'        => 'billing_payment_instructions',
+    ];
 
-    /** No bank details are invented: until Hontal sets its payment instructions, invoices point to Hontal's contacts */
+    /** No bank details are invented: until Hontal sets them, invoices point to Hontal's contacts */
     public const PAYMENT_FALLBACK = 'Hubungi Hontal untuk instruksi pembayaran: WhatsApp +62 851-7958-4244 · dhani@hontal.id';
 
     public function __construct(private readonly CommissionCalculator $calculator) {}
 
+    /** @return array{bank_name: string, bank_account_holder: string, bank_account_number: string, payment_note: string} */
+    public static function paymentDetails(): array
+    {
+        return array_map(fn ($key) => trim((string) PlatformSetting::get($key, '')), self::SETTINGS);
+    }
+
+    /** The payment text printed on an invoice (kept on the invoice when it is issued) */
     public static function paymentInstructions(): string
     {
-        $text = trim((string) PlatformSetting::get(self::PAYMENT_SETTING, ''));
+        $d = self::paymentDetails();
+        if ($d['bank_name'] === '' || $d['bank_account_number'] === '') {
+            return $d['payment_note'] !== '' ? $d['payment_note'] : self::PAYMENT_FALLBACK;
+        }
 
-        return $text !== '' ? $text : self::PAYMENT_FALLBACK;
+        return implode("
+", array_filter([
+            "Transfer ke rekening {$d['bank_name']} {$d['bank_account_number']} a.n. {$d['bank_account_holder']}.",
+            'Cantumkan nomor tagihan pada berita transfer, lalu laporkan referensi pembayaran di menu Penjualan & Tagihan. Hontal memverifikasi pembayaran secara manual.',
+            $d['payment_note'],
+        ]));
     }
 
     /** Whether the month can be invoiced now, and why not */
@@ -70,6 +91,7 @@ class InvoiceService
                         return [$live, false];
                     }
                     $calc = $this->calculator->calculate($agreement, $period);
+                    $bank = self::paymentDetails();
                     $replaces = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $agreement->id)->where('type', $type)
                         ->where('period', $period)->where('status', 'void')->latest('id')->value('id');
                     $invoice = BillingInvoice::create([
@@ -89,6 +111,9 @@ class InvoiceService
                         'cancelled_orders'     => $calc['cancelled_orders'],
                         'excluded_orders'      => $calc['excluded_orders'],
                         'amount_due'           => $calc['amount_due'],
+                        'bank_name'            => $bank['bank_name'] ?: null,
+                        'bank_account_holder'  => $bank['bank_account_holder'] ?: null,
+                        'bank_account_number'  => $bank['bank_account_number'] ?: null,
                         'payment_instructions' => self::paymentInstructions(),
                         'issued_at'            => now(),
                         'issued_by'            => $user->id,

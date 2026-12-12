@@ -370,6 +370,11 @@ Route::prefix('v1')->group(function () {
             Route::post('agreements/{agreement}/end',             [BillingController::class, 'end']);
             Route::get('agreements/{agreement}/preview',          [BillingController::class, 'preview']);
             Route::post('agreements/{agreement}/invoices',        [BillingController::class, 'issue']);
+            Route::get('agreements/{agreement}/baseline',         [BillingController::class, 'baseline']);
+            Route::post('agreements/{agreement}/baseline/start',  [BillingController::class, 'startBaseline']);
+            Route::post('agreements/{agreement}/baseline/lock',   [BillingController::class, 'lockBaseline']);
+            Route::post('agreements/{agreement}/baseline/correct', [BillingController::class, 'correctBaseline']);
+            Route::post('merchants/{merchant}/customer-import',   [BillingController::class, 'customerImport'])->whereNumber('merchant');
             Route::get('invoices/{invoice}',                      [BillingController::class, 'invoice']);
             Route::post('invoices/{invoice}/paid',                [BillingController::class, 'markPaid']);
             Route::post('invoices/{invoice}/void',                [BillingController::class, 'void']);

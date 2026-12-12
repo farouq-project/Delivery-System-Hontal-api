@@ -22,6 +22,8 @@ class FeaturesController extends Controller
             'inventory' => $merchantId ? $this->features->isEnabled($merchantId, 'inventory') : false,
             // Order via WhatsApp chat (WhatsApp settings), for the "Chat orders" page
             'chat_orders' => $merchantId ? \App\Models\TenantWaSetting::forMerchant((int) $merchantId)->intakes() : false,
+            // The customer import button: hidden unless Hontal turns it on for this merchant (onboarding)
+            'customer_import' => $merchantId ? $this->features->isEnabled($merchantId, \App\Services\Billing\AgreementService::IMPORT_FEATURE) : false,
         ];
 
         if (in_array($user->role, ['super_admin', 'developer'])) {

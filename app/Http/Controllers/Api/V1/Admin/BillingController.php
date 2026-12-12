@@ -10,6 +10,7 @@ use App\Models\PlatformSetting;
 use App\Services\Billing\AgreementService;
 use App\Services\Billing\CommissionCalculator;
 use App\Services\Billing\InvoiceService;
+use App\Services\FeatureManager;
 use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -25,6 +26,7 @@ class BillingController extends Controller
         private readonly AgreementService $agreements,
         private readonly InvoiceService $invoices,
         private readonly CommissionCalculator $calculator,
+        private readonly FeatureManager $features,
     ) {}
 
     public function overview(Request $request): JsonResponse
@@ -86,13 +88,22 @@ class BillingController extends Controller
                     'invoice' => $invoice ? $this->invoicePayload($invoice) : null, 'issuable' => $invoice ? null : $this->invoices->issuable($a, $period)];
             });
 
+        $importEvents = DB::table('merchant_admin_events as e')->leftJoin('users as u', 'u.id', '=', 'e.user_id')
+            ->where('e.merchant_id', $m->id)->where('e.setting', AgreementService::IMPORT_FEATURE)->orderByDesc('e.id')->limit(20)
+            ->get(['e.old_value', 'e.new_value', 'e.reason', 'e.created_at', 'u.name as user']);
+
         return response()->json(['data' => [
             'merchant'   => $m,
             'period'     => $period,
+            'customer_import' => [
+                'enabled' => $this->features->isEnabled($m->id, AgreementService::IMPORT_FEATURE),
+                'baseline_locked' => $this->agreements->hasLockedBaseline($m->id),
+                'events' => $importEvents,
+            ],
             'sales'      => CommissionCalculator::salesSummary($m->id, $period),
             'month'      => $month,
             'agreements' => $all->map(fn ($a) => $this->agreementPayload($a) + [
-                'existing_customers' => (int) ($snapshots[$a->id] ?? 0),
+                'baseline_customers' => (int) ($snapshots[$a->id] ?? 0),
                 'events' => ($events[$a->id] ?? collect())->map(fn ($e) => ['action' => $e->action, 'changes' => json_decode((string) $e->changes, true), 'at' => $e->created_at, 'user' => $e->user])->values(),
             ]),
             'invoices'   => BillingInvoice::withoutGlobalScopes()->where('merchant_id', $m->id)->orderByDesc('period')->orderByDesc('id')->get()
@@ -162,15 +173,62 @@ class BillingController extends Controller
 
     public function settings(): JsonResponse
     {
-        return response()->json(['data' => ['payment_instructions' => (string) PlatformSetting::get(InvoiceService::PAYMENT_SETTING, ''), 'fallback' => InvoiceService::PAYMENT_FALLBACK]]);
+        return response()->json(['data' => InvoiceService::paymentDetails() + ['preview' => InvoiceService::paymentInstructions(), 'fallback' => InvoiceService::PAYMENT_FALLBACK]]);
     }
 
+    /** Hontal's bank account for invoices: one central place; issued invoices keep the details they were issued with */
     public function updateSettings(Request $request): JsonResponse
     {
-        $data = $request->validate(['payment_instructions' => 'nullable|string|max:2000']);
-        PlatformSetting::set(InvoiceService::PAYMENT_SETTING, trim((string) ($data['payment_instructions'] ?? '')), 'string', 'Payment instructions printed on Hontal Delivery invoices');
+        $data = $request->validate([
+            'bank_name'           => 'nullable|string|max:100',
+            'bank_account_holder' => 'nullable|string|max:150',
+            'bank_account_number' => ['nullable', 'string', 'max:60', 'regex:/^[0-9 .\-]*$/'],
+            'payment_note'        => 'nullable|string|max:2000',
+        ]);
+        $labels = ['bank_name' => 'Bank name', 'bank_account_holder' => 'Account holder', 'bank_account_number' => 'Account number', 'payment_note' => 'Extra payment note'];
+        foreach (InvoiceService::SETTINGS as $field => $key) {
+            if (array_key_exists($field, $data)) {
+                PlatformSetting::set($key, trim((string) $data[$field]), 'string', "Hontal Delivery invoices: {$labels[$field]}");
+            }
+        }
 
         return $this->settings();
+    }
+
+    /** What the customer baseline would hold now (or holds, once locked) */
+    public function baseline(MerchantAgreement $agreement): JsonResponse
+    {
+        return response()->json(['data' => $this->agreements->baselineReview($agreement)]);
+    }
+
+    public function startBaseline(Request $request, MerchantAgreement $agreement): JsonResponse
+    {
+        return response()->json(['data' => $this->agreementPayload($this->agreements->startBaseline($agreement, $request->user()))]);
+    }
+
+    public function lockBaseline(Request $request, MerchantAgreement $agreement): JsonResponse
+    {
+        $data = $request->validate(['acquisition_launched_on' => 'required|date_format:Y-m-d', 'confirm' => 'accepted']);
+
+        return response()->json(['data' => $this->agreementPayload($this->agreements->lockBaseline($agreement, $data['acquisition_launched_on'], $request->user()))]);
+    }
+
+    public function correctBaseline(Request $request, MerchantAgreement $agreement): JsonResponse
+    {
+        $data = $request->validate(['action' => 'required|in:add,remove', 'customer_ids' => 'required|array|min:1|max:500',
+            'customer_ids.*' => 'integer', 'reason' => 'required|string|min:5|max:500']);
+        $changed = $this->agreements->correctBaseline($agreement, $data['action'], $data['customer_ids'], $data['reason'], $request->user());
+
+        return response()->json(['data' => ['changed' => $changed] + $this->agreements->baselineReview($agreement)]);
+    }
+
+    /** Show or hide the merchant's customer import button (hidden by default) */
+    public function customerImport(Request $request, int $merchant): JsonResponse
+    {
+        $m = Merchant::withoutGlobalScopes()->findOrFail($merchant);
+        $data = $request->validate(['enabled' => 'required|boolean', 'reason' => 'nullable|string|max:500']);
+
+        return response()->json(['data' => $this->agreements->setCustomerImport($m->id, (bool) $data['enabled'], $data['reason'] ?? null, $request->user())]);
     }
 
     private function validateAgreement(Request $request, bool $creating): array
@@ -186,6 +244,8 @@ class BillingController extends Controller
             'ends_on'            => 'nullable|date_format:Y-m-d|after_or_equal:starts_on',
             'implementation_deposit_paid_on' => 'nullable|date_format:Y-m-d',
             'implementation_final_paid_on'   => 'nullable|date_format:Y-m-d',
+            'onboarding_started_on'          => 'nullable|date_format:Y-m-d',
+            'acquisition_launched_on'        => 'nullable|date_format:Y-m-d',
             'reference'          => 'nullable|string|max:120',
             'notes'              => 'nullable|string|max:2000',
         ]);
@@ -202,7 +262,11 @@ class BillingController extends Controller
     {
         $today = CarbonImmutable::now(CommissionCalculator::timezone($a->merchant_id))->toDateString();
 
-        return $a->only(['id', 'merchant_id', 'model', 'monthly_fee', 'implementation_fee', 'status', 'customer_scope', 'reference', 'notes']) + [
+        return $a->only(['id', 'merchant_id', 'model', 'monthly_fee', 'implementation_fee', 'status', 'baseline_inherited_from', 'reference', 'notes']) + [
+            'onboarding_started_on' => $a->onboarding_started_on?->toDateString(),
+            'baseline_created_at' => $a->baseline_created_at?->toIso8601String(),
+            'baseline_locked_at' => $a->baseline_locked_at?->toIso8601String(),
+            'acquisition_launched_on' => $a->acquisition_launched_on?->toDateString(),
             'commission_rate' => $a->commission_rate !== null ? (float) $a->commission_rate : null,
             'starts_on' => $a->starts_on?->toDateString(), 'ends_on' => $a->ends_on?->toDateString(),
             'implementation_deposit_paid_on' => $a->implementation_deposit_paid_on?->toDateString(),
@@ -217,7 +281,8 @@ class BillingController extends Controller
     public static function invoicePayload(BillingInvoice $i, bool $full = false): array
     {
         $data = $i->only(['id', 'number', 'merchant_id', 'agreement_id', 'type', 'period', 'status', 'merchant_name', 'eligible_orders',
-            'cancelled_orders', 'excluded_orders', 'amount_due', 'payment_instructions', 'client_reference', 'paid_reference', 'void_reason', 'replaces_invoice_id']) + [
+            'cancelled_orders', 'excluded_orders', 'amount_due', 'bank_name', 'bank_account_holder', 'bank_account_number', 'payment_instructions',
+            'client_reference', 'paid_reference', 'void_reason', 'replaces_invoice_id']) + [
             'period_start' => $i->period_start?->toDateString(), 'period_end' => $i->period_end?->toDateString(),
             'commission_rate' => $i->commission_rate !== null ? (float) $i->commission_rate : null,
             'eligible_amount' => (float) $i->eligible_amount,
@@ -226,8 +291,9 @@ class BillingController extends Controller
         ];
         if ($full) {
             $data['lines'] = $i->lines()->orderBy('delivery_date')->orderBy('order_id')->get()
-                ->map(fn ($l) => $l->only(['order_id', 'order_number', 'customer_id', 'order_status', 'included', 'reason']) + [
-                    'delivery_date' => $l->delivery_date?->toDateString(), 'amount' => (float) $l->amount])->all();
+                ->map(fn ($l) => $l->only(['order_id', 'order_number', 'customer_id', 'order_status', 'basis', 'included', 'reason']) + [
+                    'delivery_date' => $l->delivery_date?->toDateString(), 'product_subtotal' => (float) $l->product_subtotal,
+                    'discount' => (float) $l->discount, 'delivery_fee' => (float) $l->delivery_fee, 'amount' => (float) $l->amount])->all();
             $data['events'] = InvoiceService::events($i->id);
             $data['reasons'] = CommissionCalculator::REASONS;
         }

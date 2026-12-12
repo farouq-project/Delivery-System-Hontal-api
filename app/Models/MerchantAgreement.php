@@ -10,17 +10,14 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
 /**
  * A merchant's commercial agreement with Hontal: revenue share (a commission on eligible orders) or a monthly
  * subscription. Billing only exists for a merchant that has one, set up and activated by Hontal; past agreements are
- * kept (ended or terminated), never overwritten.
+ * kept (ended or terminated), never overwritten. Revenue share also needs its customer baseline: the merchant's
+ * customers when Hontal locks it at the end of onboarding, before customer acquisition (WA Ads) starts.
  */
 class MerchantAgreement extends Model
 {
     public const MODEL_REVENUE_SHARE = 'revenue_share';
 
     public const MODEL_SUBSCRIPTION = 'subscription';
-
-    public const SCOPE_ALL = 'all';
-
-    public const SCOPE_NEW_ONLY = 'new_only';
 
     protected static function booted(): void
     {
@@ -29,7 +26,8 @@ class MerchantAgreement extends Model
 
     protected $fillable = [
         'merchant_id', 'model', 'commission_rate', 'monthly_fee', 'implementation_fee', 'starts_on', 'ends_on', 'status',
-        'customer_scope', 'implementation_deposit_paid_on', 'implementation_final_paid_on', 'reference', 'notes',
+        'onboarding_started_on', 'baseline_created_at', 'baseline_locked_at', 'baseline_locked_by', 'acquisition_launched_on',
+        'baseline_inherited_from', 'implementation_deposit_paid_on', 'implementation_final_paid_on', 'reference', 'notes',
         'activated_at', 'activated_by', 'ended_at', 'ended_by', 'created_by',
     ];
 
@@ -41,6 +39,10 @@ class MerchantAgreement extends Model
         'ends_on'                        => 'date:Y-m-d',
         'implementation_deposit_paid_on' => 'date:Y-m-d',
         'implementation_final_paid_on'   => 'date:Y-m-d',
+        'onboarding_started_on'          => 'date:Y-m-d',
+        'acquisition_launched_on'        => 'date:Y-m-d',
+        'baseline_created_at'            => 'datetime',
+        'baseline_locked_at'             => 'datetime',
         'activated_at'                   => 'datetime',
         'ended_at'                       => 'datetime',
     ];
@@ -64,6 +66,12 @@ class MerchantAgreement extends Model
     public function wasActivated(): bool
     {
         return in_array($this->status, ['active', 'ended', 'terminated'], true);
+    }
+
+    /** Revenue share bills nothing until the customer baseline is locked during onboarding */
+    public function baselineLocked(): bool
+    {
+        return $this->baseline_locked_at !== null;
     }
 
     /** The last day it covers: the end date, or the day it was terminated; null while open-ended */

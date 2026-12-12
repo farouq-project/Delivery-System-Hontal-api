@@ -5,29 +5,35 @@ namespace App\Services\Billing;
 use App\Models\DeliveryOrder;
 use App\Models\Merchant;
 use App\Models\MerchantAgreement;
+use App\Services\WhatsApp\PhoneNumber;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 
 /**
  * What an agreement bills for a month, order by order.
  *
- * The month an order belongs to is its delivery date (requested_delivery_date, the date every sales report uses), in the
- * merchant's time zone. Within the agreement's days of that month, an order counts when:
- *   - it was delivered (cancelled orders never count; pending, assigned, on the way and failed ones do not count yet);
- *   - it was recorded in Hontal on or after the agreement's first day (no back-billing of older orders);
- *   - under a later revenue-share agreement (customer_scope new_only): its customer is not one of the merchant's
- *     customers that already existed when the agreement started (merchant_agreement_customers).
- * The amount is the order's recorded value (delivery_orders.order_value) as it stands; a refund or return after delivery
- * does not change it. Commission = round(eligible amount × rate / 100) in whole rupiah.
+ * Revenue share. An order belongs to the month, and to the agreement's days, in which it was delivered (its first
+ * delivery: commission_order_snapshots, else delivered_at), in the merchant's time zone. It counts when:
+ *   - it was delivered; an order cancelled before delivery never counts, and a delivered order keeps counting when it is
+ *     cancelled or refunded afterwards (the refund is the merchant's);
+ *   - it was recorded in Hontal on or after the agreement's first day (no back-billing);
+ *   - the agreement's customer baseline is locked, and the order's customer is not in it: not one of the baseline's
+ *     customer IDs, and no baseline customer has the same phone number (PhoneNumber::toWaId), so a baseline customer
+ *     entered again later stays an existing customer;
+ *   - its commissionable amount (CommissionableAmount: net products after discount, without delivery fee) is above 0.
+ * Commission = round(eligible amount × rate / 100) in whole rupiah.
+ *
+ * Subscription: the monthly fee prorated by the agreement's days in the month (fee × days ÷ days in the month).
  */
 class CommissionCalculator
 {
     public const REASONS = [
-        'cancelled'         => 'Cancelled',
-        'not_completed'     => 'Not delivered (yet)',
-        'before_agreement'  => 'Recorded before the agreement started',
-        'existing_customer' => 'Customer existed before this agreement',
-        'no_customer'       => 'No customer on the order',
+        'cancelled'           => 'Cancelled before delivery',
+        'before_agreement'    => 'Recorded before the agreement started',
+        'baseline_not_locked' => 'Customer baseline not locked yet',
+        'existing_customer'   => 'Customer is in the baseline',
+        'no_customer'         => 'No customer or phone on the order',
+        'no_amount'           => 'No commissionable amount',
     ];
 
     public static function timezone(int $merchantId): string
@@ -60,79 +66,118 @@ class CommissionCalculator
         return $start <= $end ? [$start, $end] : null;
     }
 
-    /**
-     * @return array{period: string, period_start: ?string, period_end: ?string, type: string, commission_rate: ?float,
-     *   orders: int, eligible_orders: int, eligible_amount: float, cancelled_orders: int, excluded_orders: int,
-     *   excluded_by_reason: array<string, int>, amount_due: int, lines: list<array>}
-     */
+    /** A merchant-local date range as [from, until) timestamps in the application's time zone */
+    private static function instants(int $merchantId, string $start, string $end): array
+    {
+        $tz = self::timezone($merchantId);
+        $app = config('app.timezone');
+
+        return [CarbonImmutable::parse($start, $tz)->startOfDay()->setTimezone($app)->toDateTimeString(),
+            CarbonImmutable::parse($end, $tz)->addDay()->startOfDay()->setTimezone($app)->toDateTimeString()];
+    }
+
     public function calculate(MerchantAgreement $agreement, string $period): array
     {
         $window = self::window($agreement, $period);
+        $revenueShare = $agreement->isRevenueShare();
         $result = [
             'period' => $period, 'period_start' => $window[0] ?? null, 'period_end' => $window[1] ?? null,
-            'type' => $agreement->isRevenueShare() ? 'commission' : 'subscription',
-            'commission_rate' => $agreement->isRevenueShare() ? (float) $agreement->commission_rate : null,
+            'type' => $revenueShare ? 'commission' : 'subscription',
+            'commission_rate' => $revenueShare ? (float) $agreement->commission_rate : null,
+            'baseline_locked' => $revenueShare ? $agreement->baselineLocked() : null,
             'orders' => 0, 'eligible_orders' => 0, 'eligible_amount' => 0.0, 'cancelled_orders' => 0, 'excluded_orders' => 0,
-            'excluded_by_reason' => [], 'amount_due' => 0, 'lines' => [],
+            'excluded_by_reason' => [], 'amount_due' => 0, 'proration' => null, 'lines' => [],
         ];
         if (!$window) {
             return $result;
         }
-        if (!$agreement->isRevenueShare()) {
-            $result['orders'] = $this->orders($agreement->merchant_id, $window)->count();
-            $result['amount_due'] = (int) $agreement->monthly_fee;
+        [$from, $until] = self::instants($agreement->merchant_id, $window[0], $window[1]);
+        $delivered = DeliveryOrder::withoutGlobalScopes()->whereNull('delivery_orders.deleted_at')
+            ->where('delivery_orders.merchant_id', $agreement->merchant_id)
+            ->leftJoin('commission_order_snapshots as s', 's.order_id', '=', 'delivery_orders.id')
+            ->whereRaw('COALESCE(s.delivered_at, delivery_orders.delivered_at) >= ? AND COALESCE(s.delivered_at, delivery_orders.delivered_at) < ?', [$from, $until])
+            ->orderByRaw('COALESCE(s.delivered_at, delivery_orders.delivered_at)')->orderBy('delivery_orders.id')
+            ->get(['delivery_orders.id', 'delivery_orders.order_number', 'delivery_orders.customer_id', 'delivery_orders.customer_phone',
+                'delivery_orders.status', 'delivery_orders.order_value', 'delivery_orders.order_created_at', 'delivery_orders.created_at',
+                DB::raw('COALESCE(s.delivered_at, delivery_orders.delivered_at) as first_delivered_at'),
+                's.id as snapshot_id', 's.product_subtotal as s_subtotal', 's.discount as s_discount', 's.delivery_fee as s_fee',
+                's.commissionable_amount as s_amount', 's.basis as s_basis']);
+
+        if (!$revenueShare) {
+            $days = CarbonImmutable::parse($window[0])->diffInDays(CarbonImmutable::parse($window[1])) + 1;
+            $monthDays = CarbonImmutable::parse($window[0])->daysInMonth;
+            $result['orders'] = $delivered->count();
+            $result['proration'] = ['days' => (int) $days, 'month_days' => $monthDays];
+            $result['amount_due'] = (int) round((int) $agreement->monthly_fee * $days / $monthDays, 0, PHP_ROUND_HALF_UP);
 
             return $result;
         }
 
         $tz = self::timezone($agreement->merchant_id);
-        $recordedFrom = CarbonImmutable::parse($agreement->starts_on->toDateString(), $tz)->startOfDay()
-            ->setTimezone(config('app.timezone'))->toDateTimeString();
-        $existing = $agreement->customer_scope === MerchantAgreement::SCOPE_NEW_ONLY
-            ? DB::table('merchant_agreement_customers')->where('agreement_id', $agreement->id)->pluck('customer_id')->flip()
-            : null;
+        $recordedFrom = self::instants($agreement->merchant_id, $agreement->starts_on->toDateString(), $agreement->starts_on->toDateString())[0];
+        $baselineIds = DB::table('merchant_agreement_customers')->where('agreement_id', $agreement->id)->pluck('customer_id')->flip();
+        $baselinePhones = DB::table('merchant_agreement_customers')->where('agreement_id', $agreement->id)->whereNotNull('phone_wa')->pluck('phone_wa')->flip();
+        $customerPhones = DB::table('customers')->whereIn('id', $delivered->pluck('customer_id')->filter()->unique())->pluck('phone', 'id');
+        $live = CommissionableAmount::forOrders($delivered->whereNull('snapshot_id'));
 
         $eligibleCents = 0;
-        foreach ($this->orders($agreement->merchant_id, $window)->cursor() as $o) {
-            $recordedAt = (string) ($o->order_created_at ?? $o->created_at);
+        foreach ($delivered as $o) {
+            $amount = $o->snapshot_id
+                ? ['product_subtotal' => (float) $o->s_subtotal, 'discount' => (float) $o->s_discount, 'delivery_fee' => (float) $o->s_fee,
+                    'commissionable_amount' => (float) $o->s_amount, 'basis' => $o->s_basis]
+                : $live[$o->id];
+            $phone = PhoneNumber::toWaId($customerPhones[$o->customer_id] ?? null) ?? PhoneNumber::toWaId($o->customer_phone);
             $reason = match (true) {
-                $o->status === 'cancelled' => 'cancelled',
-                $o->status !== 'delivered' => 'not_completed',
-                $recordedAt < $recordedFrom => 'before_agreement',
-                $existing !== null && $o->customer_id === null => 'no_customer',
-                $existing !== null && isset($existing[$o->customer_id]) => 'existing_customer',
+                (string) ($o->order_created_at ?? $o->created_at) < $recordedFrom => 'before_agreement',
+                !$agreement->baselineLocked() => 'baseline_not_locked',
+                $o->customer_id !== null && isset($baselineIds[$o->customer_id]) => 'existing_customer',
+                $phone !== null && isset($baselinePhones[$phone]) => 'existing_customer',
+                $o->customer_id === null && $phone === null => 'no_customer',
+                $amount['commissionable_amount'] <= 0 => 'no_amount',
                 default => null,
             };
-            $amount = round((float) $o->order_value, 2);
-            $result['orders']++;
+            $this->addLine($result, $o, CarbonImmutable::parse($o->first_delivered_at, config('app.timezone'))->setTimezone($tz)->toDateString(), $amount, $reason);
             if ($reason === null) {
-                $result['eligible_orders']++;
-                $eligibleCents += (int) round($amount * 100);
-            } else {
-                $result['excluded_orders']++;
-                $result['excluded_by_reason'][$reason] = ($result['excluded_by_reason'][$reason] ?? 0) + 1;
-                if ($reason === 'cancelled') {
-                    $result['cancelled_orders']++;
-                }
+                $eligibleCents += (int) round($amount['commissionable_amount'] * 100);
             }
-            $result['lines'][] = [
-                'order_id' => (int) $o->id, 'order_number' => $o->order_number, 'delivery_date' => substr((string) $o->requested_delivery_date, 0, 10),
-                'customer_id' => $o->customer_id ? (int) $o->customer_id : null, 'order_status' => $o->status, 'amount' => $amount,
-                'included' => $reason === null, 'reason' => $reason,
-            ];
         }
+
+        // Cancelled before delivery: listed for the record, never counted
+        $cancelled = DeliveryOrder::withoutGlobalScopes()->whereNull('delivery_orders.deleted_at')
+            ->where('delivery_orders.merchant_id', $agreement->merchant_id)->where('status', 'cancelled')->whereNull('delivered_at')
+            ->whereNotExists(fn ($q) => $q->from('commission_order_snapshots')->whereColumn('commission_order_snapshots.order_id', 'delivery_orders.id'))
+            ->whereBetween('requested_delivery_date', $window)->orderBy('requested_delivery_date')->orderBy('id')
+            ->get(['id', 'order_number', 'customer_id', 'status', 'order_value', 'requested_delivery_date']);
+        foreach ($cancelled as $o) {
+            $this->addLine($result, $o, substr((string) $o->requested_delivery_date, 0, 10),
+                ['product_subtotal' => 0.0, 'discount' => 0.0, 'delivery_fee' => 0.0, 'commissionable_amount' => 0.0, 'basis' => null], 'cancelled');
+        }
+
         $result['eligible_amount'] = $eligibleCents / 100;
         $result['amount_due'] = (int) round($eligibleCents * (float) $agreement->commission_rate / 10000, 0, PHP_ROUND_HALF_UP);
 
         return $result;
     }
 
-    private function orders(int $merchantId, array $window)
+    private function addLine(array &$result, $o, string $day, array $amount, ?string $reason): void
     {
-        return DeliveryOrder::withoutGlobalScopes()->whereNull('deleted_at')->where('merchant_id', $merchantId)
-            ->whereBetween('requested_delivery_date', $window)
-            ->orderBy('requested_delivery_date')->orderBy('id')
-            ->select(['id', 'order_number', 'requested_delivery_date', 'customer_id', 'status', 'order_value', 'order_created_at', 'created_at']);
+        $result['orders']++;
+        if ($reason === null) {
+            $result['eligible_orders']++;
+        } else {
+            $result['excluded_orders']++;
+            $result['excluded_by_reason'][$reason] = ($result['excluded_by_reason'][$reason] ?? 0) + 1;
+            if ($reason === 'cancelled') {
+                $result['cancelled_orders']++;
+            }
+        }
+        $result['lines'][] = [
+            'order_id' => (int) $o->id, 'order_number' => $o->order_number, 'delivery_date' => $day,
+            'customer_id' => $o->customer_id ? (int) $o->customer_id : null, 'order_status' => $o->status,
+            'product_subtotal' => round((float) $amount['product_subtotal'], 2), 'discount' => round((float) $amount['discount'], 2),
+            'delivery_fee' => round((float) $amount['delivery_fee'], 2), 'amount' => round((float) $amount['commissionable_amount'], 2),
+            'basis' => $amount['basis'], 'included' => $reason === null, 'reason' => $reason,
+        ];
     }
 
     /**
