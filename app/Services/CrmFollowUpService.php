@@ -14,6 +14,9 @@ use Illuminate\Support\Facades\DB;
  * after half their usual gap (at least 3, at most 7 days); one who orders drops off by itself
  * (their habit status moves on). Lapsed and one-time customers are not on it: that is
  * reactivation, not a routine follow-up.
+ *
+ * The day's list is capped (DAILY_CAP, or more on request): today's ticks count towards it, so
+ * ticking does not pull in more names, and the rest wait for the next days, most urgent first.
  */
 class CrmFollowUpService
 {
@@ -23,11 +26,14 @@ class CrmFollowUpService
 
     public const AGAIN_MAX_DAYS = 7;
 
+    public const DAILY_CAP = 40;
+
     /**
      * @param  array  $habits  CustomerHabitService::forMerchant() for today
-     * @return array{date: string, items: list<array>, total: int, done: int}
+     * @param  int|null  $limit  customers on the day's list; null = everyone due or overdue
+     * @return array{date: string, items: list<array>, total: int, done: int, limit: int|null, eligible: int, waiting: int}
      */
-    public function today(int $merchantId, CarbonImmutable $today, array $habits): array
+    public function today(int $merchantId, CarbonImmutable $today, array $habits, ?int $limit = self::DAILY_CAP): array
     {
         $date = $today->toDateString();
         $since = $today->subDays(self::AGAIN_MAX_DAYS)->toDateString();
@@ -70,20 +76,40 @@ class CrmFollowUpService
         // Most urgent first: overdue (latest first), then due
         usort($items, fn ($a, $b) => [array_search($a['status'], self::STATUSES, true), -$a['days_late']]
             <=> [array_search($b['status'], self::STATUSES, true), -$b['days_late']]);
+        $eligible = count($items);
 
-        return ['date' => $date, 'items' => $items, 'total' => count($items), 'done' => count(array_filter($items, fn ($i) => $i['done']))];
+        if ($limit !== null) { // everyone ticked today, then the most urgent of the rest up to the cap
+            $room = max(0, $limit - count(array_filter($items, fn ($i) => $i['done'])));
+            $kept = [];
+            foreach ($items as $i) {
+                if ($i['done'] || $room-- > 0) {
+                    $kept[] = $i;
+                }
+            }
+            $items = $kept;
+        }
+
+        return [
+            'date'     => $date,
+            'items'    => $items,
+            'total'    => count($items),
+            'done'     => count(array_filter($items, fn ($i) => $i['done'])),
+            'limit'    => $limit,
+            'eligible' => $eligible,              // due or overdue today, ticked or not
+            'waiting'  => $eligible - count($items), // not on today's list: the next days'
+        ];
     }
 
     /**
      * Ticks (or unticks) customers as followed up today. Only the merchant's own customers that are
-     * on today's list are recorded; returns how many changed.
+     * due or overdue today are recorded (the cap only limits what is shown); returns how many changed.
      *
      * @param  list<int>  $customerIds
      */
     public function mark(int $merchantId, CarbonImmutable $today, array $habits, array $customerIds, bool $done, User $user): int
     {
         $date = $today->toDateString();
-        $onList = collect($this->today($merchantId, $today, $habits)['items'])->keyBy('customer_id');
+        $onList = collect($this->today($merchantId, $today, $habits, null)['items'])->keyBy('customer_id');
         $ids = array_values(array_filter(array_unique(array_map('intval', $customerIds)), fn ($id) => isset($onList[$id])));
         if (!$ids) {
             return 0;

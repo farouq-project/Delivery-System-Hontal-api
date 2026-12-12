@@ -49,16 +49,18 @@ class CrmFollowUpTest extends TestCase
         }
     }
 
-    private function list(bool $refresh = false): array
+    private function list(bool $refresh = false, ?int $limit = null): array
     {
-        return $this->actingAs($this->owner)->getJson('/api/v1/crm/follow-ups' . ($refresh ? '?refresh=1' : ''))->assertOk()->json('data');
+        $query = http_build_query(array_filter(['refresh' => $refresh ? 1 : null, 'limit' => $limit]));
+
+        return $this->actingAs($this->owner)->getJson('/api/v1/crm/follow-ups' . ($query ? "?{$query}" : ''))->assertOk()->json('data');
     }
 
-    private function mark(array $names, bool $done = true): array
+    private function mark(array $names, bool $done = true, ?int $limit = null): array
     {
-        return $this->actingAs($this->owner)->postJson('/api/v1/crm/follow-ups', [
-            'customer_ids' => array_map(fn ($n) => $this->c[$n]->id, $names), 'done' => $done,
-        ])->assertOk()->json('data');
+        return $this->actingAs($this->owner)->postJson('/api/v1/crm/follow-ups', array_filter([
+            'customer_ids' => array_map(fn ($n) => $this->c[$n]->id, $names), 'done' => $done, 'limit' => $limit,
+        ], fn ($v) => $v !== null))->assertOk()->json('data');
     }
 
     public function test_today_lists_overdue_then_due_customers_most_urgent_first(): void
@@ -69,7 +71,37 @@ class CrmFollowUpTest extends TestCase
         $this->assertSame(['overdue', 'overdue', 'due'], array_column($data['items'], 'status'));
         $this->assertSame([13, 6, 0], array_column($data['items'], 'days_late'));
         $this->assertSame([3, 0], [$data['total'], $data['done']]);
+        $this->assertSame([40, 3, 0], [$data['limit'], $data['eligible'], $data['waiting']]); // the daily cap
         $this->assertSame('Galon', $data['items'][0]['top_products'][0]['name']);
+    }
+
+    public function test_the_days_list_is_capped_most_urgent_first_and_ticks_count_towards_the_cap(): void
+    {
+        $data = $this->list(false, 2);
+        $this->assertSame(['Gita', 'Budi'], array_column($data['items'], 'customer_name'));
+        $this->assertSame([2, 3, 1], [$data['total'], $data['eligible'], $data['waiting']]); // Ani waits
+
+        $data = $this->mark(['Gita'], true, 2);
+        $this->assertSame([['Gita', true], ['Budi', false]], array_map(fn ($i) => [$i['customer_name'], $i['done']], $data['items']));
+        $this->assertSame(1, $data['waiting']); // ticking does not pull Ani in
+
+        $data = $this->mark(['Budi'], true, 2);
+        $this->assertSame([2, 2, 1], [$data['total'], $data['done'], $data['waiting']]); // all done for today
+
+        $data = $this->list(false, 3); // "Show more"
+        $this->assertSame(['Gita', 'Budi', 'Ani'], array_column($data['items'], 'customer_name'));
+        $this->assertSame([false, 0], [$data['items'][2]['done'], $data['waiting']]);
+
+        $data = $this->mark(['Ani'], true, 2); // back on the usual cap: everyone ticked today still shows
+        $this->assertSame([3, 3, 0], [$data['total'], $data['done'], $data['waiting']]);
+    }
+
+    public function test_a_customer_beyond_the_cap_can_still_be_ticked(): void
+    {
+        $data = $this->mark(['Ani'], true, 1); // not shown with a cap of 1, but due today
+        $this->assertSame([['Ani', true]], array_map(fn ($i) => [$i['customer_name'], $i['done']], $data['items']));
+        $this->assertSame(2, $data['waiting']);
+        $this->assertSame(1, CrmFollowUp::withoutGlobalScopes()->count());
     }
 
     public function test_ticking_one_records_who_and_unticking_takes_it_back(): void

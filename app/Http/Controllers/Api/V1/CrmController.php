@@ -41,9 +41,10 @@ class CrmController extends Controller
         if (!$mid) {
             return response()->json(['message' => 'No merchant context.'], 403);
         }
+        $limit = $request->validate(['limit' => 'nullable|integer|min:1|max:2000'])['limit'] ?? CrmFollowUpService::DAILY_CAP;
         [$today, $habits] = $this->habitsToday($mid, $request->boolean('refresh'));
 
-        return response()->json(['data' => $this->followUps->today($mid, $today, $habits)]);
+        return response()->json(['data' => $this->followUps->today($mid, $today, $habits, (int) $limit)]);
     }
 
     /** Tick customers "OK" (followed up today), or untick them; "check all" sends every id on the list */
@@ -57,11 +58,12 @@ class CrmController extends Controller
             'customer_ids'   => 'required|array|min:1|max:2000',
             'customer_ids.*' => 'integer',
             'done'           => 'required|boolean',
+            'limit'          => 'nullable|integer|min:1|max:2000', // the list shown, to answer with
         ]);
         [$today, $habits] = $this->habitsToday($mid);
         $this->followUps->mark($mid, $today, $habits, $data['customer_ids'], (bool) $data['done'], $request->user());
 
-        return response()->json(['data' => $this->followUps->today($mid, $today, $habits)]);
+        return response()->json(['data' => $this->followUps->today($mid, $today, $habits, (int) ($data['limit'] ?? CrmFollowUpService::DAILY_CAP))]);
     }
 
     /** Today's habits in the merchant's time zone, cached for a few minutes (plain arrays only) */
