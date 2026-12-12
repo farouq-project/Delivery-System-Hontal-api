@@ -28,8 +28,9 @@ dormant or lost: without a new order, nothing else re-evaluates them.
 Checked read-only on the server, 12 December 2026:
 
 - `php artisan schedule:list` shows both tasks, so they are **configured in code**.
-- There is no `crontab` command over SSH; on this host cron jobs are set in hPanel, and the only job there runs the
-  WhatsApp queue worker (`queue:work`), not `schedule:run`.
+- There is no `crontab` command over SSH; on this host cron jobs are set in hPanel (not visible from here). A cron job
+  does process the queue (a test job is picked up within a minute after each deploy), but nothing runs
+  `schedule:run`, as the next two points show.
 - `hontal_kirim_batches` has **0 rows**. `kirim:close-batch` opens a batch on every run, so it has never run.
 - `customer_profiles`: 2,162 healthy, 181 active, 56 at risk, **0 dormant, 0 lost**, while **370** profiles have a last
   order more than 90 days ago. `customers:recalculate-health` has never run either.
