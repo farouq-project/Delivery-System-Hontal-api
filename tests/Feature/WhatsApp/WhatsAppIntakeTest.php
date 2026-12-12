@@ -900,6 +900,31 @@ class WhatsAppIntakeTest extends TestCase
         Http::assertSent(fn (HttpRequest $r) => ($r['typing_indicator']['type'] ?? null) === 'text' && ($r['status'] ?? null) === 'read');
     }
 
+    public function test_typing_and_the_read_mark_only_come_when_the_bot_answers(): void
+    {
+        [, $owner] = $this->shop(['intake_reply_delay_min' => 120, 'intake_reply_delay_max' => 120]);
+        Sleep::fake(syncWithCarbon: true);
+        // "typing…" is the same call that marks the customer's messages read (blue ticks)
+        $calls = fn () => collect(Http::recorded())->map(fn ($pair) => isset($pair[0]['typing_indicator']) ? 'typing'
+            : (isset($pair[0]['to']) ? 'message' : null))->filter()->values()->all();
+        $this->say('Pagi kak');
+        $this->startOrder($owner);
+        $this->worker(3 * 60);
+        $this->assertSame(['typing', 'message'], $calls()); // "typing…" just before the greeting
+        $sent = count($this->bot());
+
+        $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
+        $this->say('Kalau rokok ada kak?');
+        $this->worker(3 * 60);
+        $this->assertCount($sent, $this->bot()); // left for the admin: no reply…
+        $this->assertSame(['typing', 'message'], $calls()); // …no "typing…", and the message stays unread
+
+        $this->say('Ada produk apa aja kak?');
+        $this->worker(3 * 60);
+        $this->assertCount($sent + 1, $this->bot());
+        $this->assertSame(['typing', 'message', 'typing', 'message'], $calls()); // answered: "typing…" first
+    }
+
     public function test_unknown_items_get_a_clean_label_wait_for_the_admins_price_and_can_be_saved_as_products(): void
     {
         [$merchant, $owner] = $this->shop(['intake_transfer_enabled' => true, 'intake_bank_details' => 'BCA 1']);

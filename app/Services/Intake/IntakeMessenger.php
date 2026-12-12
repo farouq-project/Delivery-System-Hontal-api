@@ -7,8 +7,11 @@ use App\Models\Scopes\MerchantScope;
 use App\Models\WaConversation;
 use App\Models\WaIntake;
 use App\Models\WaMessage;
+use App\Models\WaAccount;
 use App\Services\WhatsApp\WhatsAppClient;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Sleep;
 
 /**
  * The bot's outgoing messages. Each is logged in wa_messages (event intake_bot) and sent by the
@@ -20,6 +23,39 @@ use Illuminate\Support\Facades\DB;
  */
 class IntakeMessenger
 {
+    /** Seconds of "typing…" before the bot's next message; null: none (used once) */
+    private ?int $typing = null;
+
+    /**
+     * Shows "typing…" just before the bot's first message of this run, so the customer only sees
+     * it when the bot really answers. The same WhatsApp call marks their messages as read (blue
+     * ticks): while the bot stays silent and leaves a message for the admin, it stays unread.
+     */
+    public function typingFirst(?int $seconds): void
+    {
+        $this->typing = $seconds;
+    }
+
+    /** Before the bot speaks (also before a tracking link it sends): "typing…" once, then a short pause */
+    public function aboutToSpeak(WaIntake $intake): void
+    {
+        $seconds = $this->typing;
+        if ($seconds === null) {
+            return;
+        }
+        $this->typing = null;
+        try {
+            $wamid = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $intake->wa_conversation_id)
+                ->where('direction', 'inbound')->whereNotNull('wamid')->where('created_at', '>=', now()->subDay())->latest('id')->value('wamid');
+            $account = WaAccount::withoutGlobalScope(MerchantScope::class)->find($intake->wa_account_id);
+            if ($wamid && $account?->status === 'active' && app(WhatsAppClient::class)->typing($account, $wamid)) {
+                Sleep::for($seconds)->seconds();
+            }
+        } catch (\Throwable $e) {
+            Log::info('[WA INTAKE] typing indicator not shown', ['intake_id' => $intake->id, 'error' => mb_substr($e->getMessage(), 0, 200)]);
+        }
+    }
+
     public function text(WaIntake $intake, string $body): WaMessage
     {
         return $this->send($intake, 'text', WhatsAppClient::textPayload($intake->wa_id, $body), $body);
@@ -45,6 +81,7 @@ class IntakeMessenger
 
     private function send(WaIntake $intake, string $type, array $payload, string $body): WaMessage
     {
+        $this->aboutToSpeak($intake);
         $message = WaMessage::create([
             'merchant_id' => $intake->merchant_id, 'wa_account_id' => $intake->wa_account_id, 'wa_conversation_id' => $intake->wa_conversation_id,
             'wa_intake_id' => $intake->id, 'order_id' => $intake->order_id, 'direction' => 'outbound', 'event' => 'intake_bot',

@@ -267,7 +267,8 @@ class IntakeEngine
     }
 
     /** The delayed answer is due (SendIntakeReply): reads everything that came in meanwhile and answers once */
-    public function processDue(int $intakeId): void
+    /** @param int|null $typing seconds of "typing…" before the bot's first message (delayed answers) */
+    public function processDue(int $intakeId, ?int $typing = null): void
     {
         $lock = Cache::lock("wa-intake:{$intakeId}", 180);
         try {
@@ -276,6 +277,7 @@ class IntakeEngine
             return;
         }
         try {
+            $this->send->typingFirst($typing);
             $intake = WaIntake::withoutGlobalScope(MerchantScope::class)->find($intakeId);
             if (!$intake?->reply_due_at) {
                 return; // answered by another run
@@ -292,6 +294,7 @@ class IntakeEngine
             }
             $this->run($intakeId, $nudge);
         } finally {
+            $this->send->typingFirst(null);
             $lock->release();
         }
     }
@@ -1350,6 +1353,7 @@ class IntakeEngine
         }
         $account = WaAccount::withoutGlobalScope(MerchantScope::class)->find($intake->wa_account_id);
         $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
+        $this->send->aboutToSpeak($intake); // the link or the "on the way" text follows
         $sent = $account && $conversation ? app(TrackingAutoReply::class)->linkFor($account, $conversation, $order, $question) : null;
         if (!$sent) {
             $this->say($intake, $r->onTheWay()); // tracking off, or the link went out minutes ago
