@@ -8,6 +8,7 @@ use App\Models\Customer;
 use App\Models\DeliveryOrder;
 use App\Models\MerchantCluster;
 use App\Models\MerchantSetting;
+use App\Services\Billing\AgreementService;
 use App\Services\CustomerDomainRebuildService;
 use App\Services\Geocoding\GoogleGeocodingService;
 use App\Services\GoogleMapsLinkService;
@@ -303,6 +304,8 @@ class CustomerController extends Controller
                 // 1. Reassign orders to primary
                 DeliveryOrder::whereIn('customer_id', $duplicateIds)
                     ->update(['customer_id' => $primary->id]);
+                // A billing agreement that counted a duplicate as an existing customer counts the primary too
+                AgreementService::customersMerged($merchantId, $primary->id, $duplicateIds->all());
 
                 // 2. Reassign timeline events to primary (preserve full history)
                 DB::table('customer_timelines')

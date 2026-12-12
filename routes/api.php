@@ -15,6 +15,7 @@ use App\Http\Controllers\Api\V1\DriverController;
 use App\Http\Controllers\Api\V1\OrderController;
 use App\Http\Controllers\Api\V1\ReportController;
 use App\Http\Controllers\Api\V1\CrmController;
+use App\Http\Controllers\Api\V1\MerchantBillingController;
 use App\Http\Controllers\Api\V1\WhatsAppSettingsController;
 use App\Http\Controllers\Api\V1\AlertsController;
 use App\Http\Controllers\Api\Webhooks\WhatsAppWebhookController;
@@ -23,6 +24,7 @@ use App\Http\Controllers\Api\V1\RouteController;
 use App\Http\Controllers\Api\V1\SettingsController;
 use App\Http\Controllers\Api\V1\UserController;
 use App\Http\Controllers\Api\V1\Admin\ApplicationController;
+use App\Http\Controllers\Api\V1\Admin\BillingController;
 use App\Http\Controllers\Api\V1\Admin\AdminCustomerController;
 use App\Http\Controllers\Api\V1\Admin\CrmMessageTemplateController;
 use App\Http\Controllers\Api\V1\Admin\CrmProspectController;
@@ -270,6 +272,16 @@ Route::prefix('v1')->group(function () {
             Route::post('follow-ups', [CrmController::class, 'markFollowUps']);
         });
 
+    // ─── SALES SUMMARY & BILLING (the merchant's own; billing itself is owner-only inside the controller) ───
+    Route::middleware(['auth:sanctum', 'role:super_admin,merchant_owner,dispatcher,developer,merchant_ops'])
+        ->prefix('billing')
+        ->group(function () {
+            Route::get('summary',                          [MerchantBillingController::class, 'summary']);
+            Route::get('account',                          [MerchantBillingController::class, 'account']);
+            Route::get('invoices/{invoice}',               [MerchantBillingController::class, 'invoice'])->whereNumber('invoice');
+            Route::post('invoices/{invoice}/payment',      [MerchantBillingController::class, 'reportPayment'])->whereNumber('invoice');
+        });
+
     // ─── BUSINESS INTELLIGENCE (Phase 4.1 — role-gated inside controller) ───
     Route::middleware(['auth:sanctum', 'role:super_admin,merchant_owner,developer,merchant_ops'])
         ->prefix('bi')
@@ -345,6 +357,23 @@ Route::prefix('v1')->group(function () {
 
     // ─── SUPER ADMIN PLATFORM ROUTES (Phase 5.2 / 5.2A / 5.3) ──────────────
     Route::middleware(['auth:sanctum', 'role:super_admin'])->prefix('admin')->group(function () {
+
+        // Hontal Delivery billing: agreements, monthly commission / subscription invoices, manual payment verification
+        Route::prefix('billing')->group(function () {
+            Route::get('overview',                                [BillingController::class, 'overview']);
+            Route::get('settings',                                [BillingController::class, 'settings']);
+            Route::put('settings',                                [BillingController::class, 'updateSettings']);
+            Route::get('merchants/{merchant}',                    [BillingController::class, 'merchant'])->whereNumber('merchant');
+            Route::post('merchants/{merchant}/agreements',        [BillingController::class, 'storeAgreement'])->whereNumber('merchant');
+            Route::patch('agreements/{agreement}',                [BillingController::class, 'updateAgreement']);
+            Route::post('agreements/{agreement}/activate',        [BillingController::class, 'activate']);
+            Route::post('agreements/{agreement}/end',             [BillingController::class, 'end']);
+            Route::get('agreements/{agreement}/preview',          [BillingController::class, 'preview']);
+            Route::post('agreements/{agreement}/invoices',        [BillingController::class, 'issue']);
+            Route::get('invoices/{invoice}',                      [BillingController::class, 'invoice']);
+            Route::post('invoices/{invoice}/paid',                [BillingController::class, 'markPaid']);
+            Route::post('invoices/{invoice}/void',                [BillingController::class, 'void']);
+        });
 
         // Phase 5.3 — Platform Dashboard
         Route::get('dashboard',                [PlatformDashboardController::class, 'dashboard']);

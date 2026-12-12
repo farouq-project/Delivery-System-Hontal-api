@@ -48,6 +48,11 @@ class GrowthDashboardController extends Controller
             }
         }
 
+        // A platform user who has not picked a merchant: a clear 403 instead of a TypeError (500) further down
+        if (!$user->merchant_id && !$request->has('merchant_id')) {
+            return response()->json(['message' => 'No merchant context.'], 403);
+        }
+
         return null;
     }
 

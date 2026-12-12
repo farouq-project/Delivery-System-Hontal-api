@@ -64,6 +64,15 @@ class CachedPlainDataTest extends TestCase
         $this->assertSame('Utara', $sales['top_areas'][0]['cluster']);
     }
 
+    public function test_a_platform_user_without_a_merchant_gets_a_clear_403(): void
+    {
+        $admin = User::factory()->create(['role' => 'super_admin', 'merchant_id' => null]);
+        foreach (['revenue-trend', 'executive', 'sales'] as $page) {
+            $this->actingAs($admin)->getJson("/api/v1/bi/growth/{$page}")->assertForbidden()->assertJsonPath('message', 'No merchant context.');
+        }
+        $this->actingAs($admin)->getJson("/api/v1/bi/growth/revenue-trend?merchant_id={$this->merchant->id}")->assertOk();
+    }
+
     public function test_monthly_revenue_for_the_progress_chart(): void
     {
         $data = $this->actingAs($this->owner)->getJson('/api/v1/bi/growth/revenue-trend?months=6')->assertOk()->json('data');
