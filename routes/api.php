@@ -315,6 +315,17 @@ Route::prefix('v1')->group(function () {
             });
         });
 
+    // ─── CHATBOT TEXTS (owner) — the page Hontal shows per merchant; every change waits for Hontal ───
+    Route::middleware(['auth:sanctum', 'role:merchant_owner'])->prefix('chatbot')->group(function () {
+        Route::get('/',                    [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'index']);
+        Route::put('texts/{key}',          [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'saveText'])->where('key', '[a-z_]+');
+        Route::post('questions',           [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'storeQuestion']);
+        Route::put('questions/{id}',       [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'updateQuestion'])->whereNumber('id');
+        Route::delete('questions/{id}',    [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'destroyQuestion'])->whereNumber('id');
+        Route::delete('{id}/pending',      [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'cancel'])->whereNumber('id');
+        Route::post('test',                [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'test']);
+    });
+
     // ─── WHATSAPP NOTIFICATIONS (owner) — everything off until the merchant switches it on ───
     Route::middleware(['auth:sanctum', 'role:super_admin,developer,merchant_owner'])->prefix('whatsapp')->group(function () {
         Route::get('settings',              [WhatsAppSettingsController::class, 'show']);
@@ -357,6 +368,16 @@ Route::prefix('v1')->group(function () {
 
     // ─── SUPER ADMIN PLATFORM ROUTES (Phase 5.2 / 5.2A / 5.3) ──────────────
     Route::middleware(['auth:sanctum', 'role:super_admin'])->prefix('admin')->group(function () {
+
+        // The owners' chatbot texts: which merchants see the page, and approving their changes
+        Route::prefix('chatbot')->group(function () {
+            Route::get('merchants',                       [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'merchants']);
+            Route::get('merchants/{merchant}',            [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'merchant'])->whereNumber('merchant');
+            Route::post('merchants/{merchant}/visibility', [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'visibility'])->whereNumber('merchant');
+            Route::get('pending',                         [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'pending']);
+            Route::post('{id}/approve',                   [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'approve'])->whereNumber('id');
+            Route::post('{id}/reject',                    [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'reject'])->whereNumber('id');
+        });
 
         // Hontal Delivery billing: agreements, monthly commission / subscription invoices, manual payment verification
         Route::prefix('billing')->group(function () {

@@ -427,6 +427,9 @@ class IntakeEngine
         if ($this->catalogueAnswer($intake, $text, !($intake->items ?? []))) {
             return; // "ada barang apa saja?", "harga galon berapa?": from the merchant's data
         }
+        if ($this->customAnswer($intake, $text)) {
+            return; // "jam buka?", "bisa COD?": the owner's own questions
+        }
         $text = $this->catalogueLines($intake, $text);
         if ($text === '') {
             return;
@@ -1292,6 +1295,9 @@ class IntakeEngine
         if ($this->catalogueAnswer($intake, $text, false)) {
             return;
         }
+        if ($this->customAnswer($intake, $text)) {
+            return;
+        }
         if (Openers::only($text)) {
             $this->newOrder($intake, $texts->first());
             return;
@@ -1437,34 +1443,105 @@ class IntakeEngine
     }
 
     /**
-     * Several customer messages read together ("adanya apa aja kak?" + "ada produk apa aja?" + "mau
-     * pesan susu bisa kak?"): a product question among them is answered from the catalogue (once:
-     * the full list when it was asked for), and the other messages are read as usual. Returns what
-     * is left to read; '' when nothing is (then the answer also asks what to order, as for one
-     * question alone).
+     * Several customer messages read together ("adanya apa aja kak?" + "jam buka?" + "mau pesan
+     * susu bisa kak?"): the owner's questions among them get their replies, a product question is
+     * answered from the catalogue (once: the full list when it was asked for), and the other
+     * messages are read as usual. Returns what is left to read; '' when nothing is (then the
+     * product answer also asks what to order, as for one question alone).
      */
     private function catalogueLines(WaIntake $intake, string $text): string
     {
         $lines = array_values(array_filter(array_map('trim', preg_split('/\R/u', $text)), fn ($l) => $l !== ''));
         $catalogue = $this->catalogue($intake);
-        if (count($lines) < 2 || $catalogue->isEmpty()) {
+        if (count($lines) < 2 || ($catalogue->isEmpty() && !ChatbotTexts::questions((int) $intake->merchant_id))) {
             return $text;
         }
-        $questions = $rest = [];
+        $questions = $custom = $rest = [];
         foreach ($lines as $line) {
-            if ($q = CatalogueQuestions::detect($line, $catalogue->entries())) {
+            if (!$catalogue->isEmpty() && ($q = CatalogueQuestions::detect($line, $catalogue->entries()))) {
                 $questions[] = ['line' => $line, 'kind' => $q['kind']];
+            } elseif ($c = $this->customQuestion($intake, $line)) {
+                $custom[$c['id']] = $c; // the same question twice: one reply
             } else {
                 $rest[] = $line;
             }
         }
-        if (!$questions) {
+        if (!$questions && !$custom) {
             return $text;
         }
-        $asked = collect($questions)->firstWhere('kind', CatalogueQuestions::LIST) ?? last($questions);
         $left = array_values(array_filter($rest, fn ($l) => Pleasantries::needsReply('text', $l) && !Openers::only($l)));
-        $this->catalogueAnswer($intake, $asked['line'], !$left && !($intake->items ?? []));
+        foreach ($custom as $c) {
+            $this->say($intake, $this->replies($intake)->custom($c['reply']));
+        }
+        if ($questions) {
+            $asked = collect($questions)->firstWhere('kind', CatalogueQuestions::LIST) ?? last($questions);
+            $this->catalogueAnswer($intake, $asked['line'], !$left && !($intake->items ?? []));
+        } else {
+            $this->afterCustom($intake);
+        }
         return $left ? implode("\n", $left) : '';
+    }
+
+    /**
+     * One of the owner's custom questions ("jam buka?", "bisa COD?"): their approved reply. Not
+     * when the message is an order ("galon 2, bisa cod?" is read by the model).
+     */
+    private function customAnswer(WaIntake $intake, string $text): bool
+    {
+        $question = $this->customQuestion($intake, $text);
+        if (!$question) {
+            return false;
+        }
+        $this->say($intake, $this->replies($intake)->custom($question['reply']));
+        $this->afterCustom($intake);
+        return true;
+    }
+
+    private function customQuestion(WaIntake $intake, string $text): ?array
+    {
+        $questions = ChatbotTexts::questions((int) $intake->merchant_id);
+        if (!$questions || (preg_match('/\d/', $text) && CatalogueQuestions::mentionsProduct($text, $this->catalogue($intake)->entries()))) {
+            return null;
+        }
+        return CustomQuestions::match($text, $questions);
+    }
+
+    /** After an owner's answer the bot asks its own question again; a chat order started by the question itself only answers it */
+    private function afterCustom(WaIntake $intake): void
+    {
+        if ($intake->started_by === 'question' && !($intake->items ?? []) && $intake->pending_question === null) {
+            $this->quiet = true;
+        } else {
+            $this->chatty = true;
+        }
+    }
+
+    /**
+     * A customer with no chat order asks one of the owner's questions: the reply, in a chat order
+     * started for it (so a following order is taken by the bot). It asks nothing further, and
+     * ends quietly when nothing else comes. Only where the bot is on and not paused in the chat.
+     */
+    public function questionStart(WaConversation $conversation, WaMessage $message): bool
+    {
+        $settings = TenantWaSetting::forMerchant((int) $conversation->merchant_id);
+        if (!$settings->intakes() || $message->type !== 'text' || WaIntake::activeFor($conversation->id)) {
+            return false;
+        }
+        if ($this->followUpIntake($conversation->id)?->followupPaused()) {
+            return false; // the admin paused the bot in this chat
+        }
+        $questions = ChatbotTexts::questions((int) $conversation->merchant_id);
+        if (!$questions || !CustomQuestions::match((string) $message->body, $questions)) {
+            return false;
+        }
+        try {
+            $intake = $this->start($conversation, 'question', null, $message->id);
+        } catch (IntakeException) {
+            return false;
+        }
+        $message->update(['wa_intake_id' => $intake->id]);
+        $this->scheduler->nudge($intake);
+        return true;
     }
 
     /**
@@ -1794,15 +1871,19 @@ class IntakeEngine
             || $intake->waiting_since?->getTimestamp() !== $since) {
             return; // answered, closed, or waiting since a later question
         }
+        $idle = !($intake->items ?? []) && $intake->pending_question === null; // only a question was answered: nothing to follow up
         if ($what === 'remind') {
             $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
-            if (!$intake->reminded_at && $conversation?->windowOpen()) {
+            if (!$idle && !$intake->reminded_at && $conversation?->windowOpen()) {
                 $intake->update(['reminded_at' => now()]);
                 $this->say($intake, $this->replies($intake)->reminder());
             }
             return;
         }
         $intake->update(['status' => 'expired', 'closed_at' => now(), 'pending_question' => null, 'waiting_since' => null]);
+        if ($idle) {
+            return;
+        }
         $minutes = self::silenceMinutes(TenantWaSetting::forMerchant((int) $intake->merchant_id))[1];
         $span = $minutes % 60 === 0 ? ($minutes / 60) . ' jam' : "{$minutes} menit";
         $this->alert($intake, 'intake_expired', 'Chat pesanan tidak dilanjutkan',

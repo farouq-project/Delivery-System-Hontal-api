@@ -85,10 +85,6 @@ class WhatsAppSettingsController extends Controller
             'payment_gateway_server_key' => 'sometimes|nullable|string|max:200',
             'payment_gateway_client_key' => 'sometimes|nullable|string|max:200',
             'payment_gateway_sandbox'  => 'sometimes|boolean',
-            'intake_greeting'          => 'sometimes|nullable|string|max:500',
-            'intake_bot_reply'         => 'sometimes|nullable|string|max:500',
-            'intake_cannot_answer'     => 'sometimes|nullable|string|max:500',
-            'intake_change_reply'      => 'sometimes|nullable|string|max:500',
             'intake_followup_ai_cap'   => 'sometimes|integer|min:1|max:50',
             'intake_reply_delay_min'   => 'sometimes|integer|min:0|max:600',
             'intake_reply_delay_max'   => 'sometimes|integer|min:0|max:600',
@@ -102,11 +98,6 @@ class WhatsAppSettingsController extends Controller
         }
         if ((int) $pick('intake_expire_minutes') <= (int) $pick('intake_remind_minutes')) {
             return response()->json(['message' => 'The chat must expire after the reminder.', 'errors' => ['intake_expire_minutes' => ['Must be later than the reminder.']]], 422);
-        }
-        foreach (['intake_greeting', 'intake_bot_reply', 'intake_cannot_answer', 'intake_change_reply'] as $key) {
-            if (array_key_exists($key, $data)) {
-                $data[$key] = trim((string) $data[$key]) !== '' ? trim((string) $data[$key]) : null; // empty = the default text
-            }
         }
         if ($error = $this->intakeErrors($merchantId, $data)) {
             return response()->json(['message' => reset($error)[0], 'errors' => $error], 422);

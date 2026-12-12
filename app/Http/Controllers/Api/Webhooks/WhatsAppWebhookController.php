@@ -196,6 +196,9 @@ class WhatsAppWebhookController extends Controller
             if ($this->catalogueStart($conversation, $message)) {
                 continue; // "ada barang apa saja?": answered from the catalogue, and a chat order starts
             }
+            if ($this->questionStart($conversation, $message)) {
+                continue; // "jam buka?": one of the owner's questions, answered by the bot
+            }
 
             try {
                 // First the unanswered clock (a tracking auto-reply may answer right after)
@@ -223,6 +226,17 @@ class WhatsAppWebhookController extends Controller
         } catch (\Throwable $e) {
             report($e);
             return null;
+        }
+    }
+
+    /** One of the owner's questions from a customer with no chat order (bot on): the bot answers */
+    private function questionStart(WaConversation $conversation, WaMessage $message): bool
+    {
+        try {
+            return app(IntakeEngine::class)->questionStart($conversation, $message);
+        } catch (\Throwable $e) {
+            report($e);
+            return false;
         }
     }
 

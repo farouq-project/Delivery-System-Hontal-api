@@ -7,9 +7,9 @@ use App\Models\WaIntake;
 
 /**
  * Everything the bot says, in casual Indonesian. Fixed texts: the AI never writes to the
- * customer. "kak" by default, or "Bu"/"Pak" once the customer asks for it. The greeting, the
- * answer to "is this a bot?", the hand-over text and the reply to a change request can be edited
- * per merchant.
+ * customer. "kak" by default, or "Bu"/"Pak" once the customer asks for it. Most texts can be
+ * reworded per merchant (ChatbotTexts: the owner's page, approved by Hontal); the defaults live
+ * there too. The order summary and the price list keep their fixed layout.
  */
 class IntakeReplies
 {
@@ -17,7 +17,7 @@ class IntakeReplies
 
     public const DEFAULT_GREETING = 'Halo kak 😊 Mau pesan apa kak?';
 
-    public const DEFAULT_BOT_REPLY = 'Iya kak, kami sistem otomatis yang bantu toko {shop} mencatat pesanan 😊 Tapi admin toko standby kalau kakak mau pesan langsung ke admin.';
+    public const DEFAULT_BOT_REPLY = 'Iya kak, kami sistem otomatis yang bantu toko {toko} mencatat pesanan 😊 Tapi admin toko standby kalau kakak mau pesan langsung ke admin.';
 
     public const DEFAULT_CANNOT_ANSWER = 'Untuk itu kami belum bisa jawab kak, sudah kami sampaikan ke admin ya. Admin sebentar lagi akan membalas kakak langsung 😊';
 
@@ -31,36 +31,36 @@ class IntakeReplies
         return match ($this->intake->salutation) { 'bu' => 'Bu', 'pak' => 'Pak', default => 'kak' };
     }
 
-    /** The first message when the bot asks what to order (editable per merchant) */
+    /** The first message when the bot asks what to order */
     public function greeting(): string
     {
-        return $this->own($this->settings?->intake_greeting, self::DEFAULT_GREETING);
+        return $this->text('greeting');
     }
 
     /** In front of the first message when the bot already knows what is ordered */
     public function hello(): string
     {
-        return "Halo {$this->s()} 😊";
+        return $this->text('hello');
     }
 
     public function askItems(): string
     {
-        return "Mau pesan apa {$this->s()}? Tulis nama barang dan jumlahnya ya 😊";
+        return $this->text('ask_items');
     }
 
     public function askQuantity(string $item): string
     {
-        return "Untuk {$item}, berapa jumlahnya {$this->s()}?";
+        return $this->text('ask_quantity', ['produk' => $item]);
     }
 
     public function askSavedAddress(string $address): string
     {
-        return "Diantar ke alamat biasa ya {$this->s()}?\n📍 {$address}";
+        return $this->text('ask_saved_address', ['alamat' => $address]);
     }
 
     public function askLocation(): string
     {
-        return "Mau dikirim ke alamat mana {$this->s()}? Tekan tombol di bawah untuk kirim lokasi (sharelock), atau ketik alamat lengkapnya 🙏";
+        return $this->text('ask_location');
     }
 
     /** The prices and the total, sent before the address is asked */
@@ -71,28 +71,27 @@ class IntakeReplies
 
     public function vagueAddress(): string
     {
-        return "Alamatnya belum ketemu titik yang pas {$this->s()} 🙏 Boleh kirim lokasi (sharelock) lewat tombol di bawah?";
+        return $this->text('vague_address');
     }
 
     public function confirmShared(string $address): string
     {
-        return "Lokasinya di sini ya {$this->s()}?\n📍 {$address}";
+        return $this->text('confirm_shared', ['alamat' => $address]);
     }
 
     public function confirmPin(): string
     {
-        return "Titik di peta di atas sudah sesuai {$this->s()}?";
+        return $this->text('confirm_pin');
     }
 
     public function askAddressDetail(): string
     {
-        return "Boleh ditambah detail alamatnya {$this->s()}? (blok/no. rumah, patokan, mis. rumah pojok warna hijau)";
+        return $this->text('ask_address_detail');
     }
 
     public function outOfArea(float $km): string
     {
-        $km = number_format($km, 1, ',', '.');
-        return "Lokasi {$this->s()} sekitar {$km} km dari toko kami, di luar area antar biasa. Admin akan konfirmasi dulu ya {$this->s()} 🙏";
+        return $this->text('out_of_area', ['km' => number_format($km, 1, ',', '.')]);
     }
 
     public function needsPrice(array $items): string
@@ -102,23 +101,22 @@ class IntakeReplies
 
     public function stillWaiting(): string
     {
-        return "Masih dicek admin ya {$this->s()}, sebentar 🙏";
+        return $this->text('still_waiting');
     }
 
     public function askName(): string
     {
-        return "Pesanannya atas nama siapa {$this->s()}?";
+        return $this->text('ask_name');
     }
 
     public function askPayment(): string
     {
-        return "Pembayarannya mau pakai apa {$this->s()}?";
+        return $this->text('ask_payment');
     }
 
     public function paymentNotAvailable(array $methods): string
     {
-        $list = implode(' atau ', array_map(fn ($m) => self::PAYMENT_LABELS[$m], $methods));
-        return "Maaf {$this->s()}, untuk sekarang pembayarannya bisa {$list} 🙏";
+        return $this->text('payment_not_available', ['metode' => implode(' atau ', array_map(fn ($m) => self::PAYMENT_LABELS[$m], $methods))]);
     }
 
     public function summary(array $lines, float $total, string $address, ?string $detail, string $day, string $payment, ?string $notes, ?string $name): string
@@ -132,106 +130,108 @@ class IntakeReplies
 
     public function askChange(): string
     {
-        return "Baik {$this->s()}, mau ubah bagian mana? (barang, jumlah, alamat, hari antar atau pembayaran)";
+        return $this->text('ask_change');
     }
 
     public function orderCreated(string $orderNumber, string $day, float $total, string $method): string
     {
         $pay = $method === 'cod' ? 'Pembayaran di tempat ' . self::rupiah($total) . '.' : 'Pembayaran sudah diterima.';
-        return "Pesanan sudah dicatat ✅\nNo. {$orderNumber}\nDiantar: {$day}\n{$pay}\nTerima kasih {$this->s()} 🙏";
+        return $this->text('order_created', ['no_pesanan' => $orderNumber, 'hari' => $day, 'pembayaran' => $pay]);
     }
 
     public function transferInstructions(float $total, string $bank): string
     {
-        return 'Silakan transfer *' . self::rupiah($total) . "* ke:\n{$bank}\n\nLalu kirim foto bukti transfernya di chat ini ya {$this->s()} 🙏";
+        return $this->text('transfer_instructions', ['total' => self::rupiah($total), 'rekening' => $bank]);
     }
 
     public function askProof(): string
     {
-        return "Ditunggu foto bukti transfernya ya {$this->s()} 🙏";
+        return $this->text('ask_proof');
     }
 
     public function proofReceived(): string
     {
-        return "Bukti transfer sudah kami terima, admin cek dulu ya {$this->s()} 🙏";
+        return $this->text('proof_received');
     }
 
     public function paymentLink(float $total, string $url): string
     {
-        return 'Silakan bayar *' . self::rupiah($total) . "* lewat link berikut (QRIS / e-wallet):\n{$url}\n\nPesanan langsung kami proses setelah pembayaran masuk ya {$this->s()} 🙏";
+        return $this->text('payment_link', ['total' => self::rupiah($total), 'link' => $url]);
     }
 
-    /** "Is this a bot?": honest, never a person (editable per merchant) */
+    /** "Is this a bot?": honest, never a person */
     public function botDisclosure(): string
     {
-        return $this->own($this->settings?->intake_bot_reply, self::DEFAULT_BOT_REPLY);
+        return $this->text('bot_disclosure');
     }
 
-    /** Something the bot cannot answer: the admin takes over (editable per merchant) */
+    /** Something the bot cannot answer (no longer sent: such messages wait for the admin) */
     public function cannotAnswer(): string
     {
-        return $this->own($this->settings?->intake_cannot_answer, self::DEFAULT_CANNOT_ANSWER);
+        return $this->fill(trim((string) $this->settings?->intake_cannot_answer) ?: self::DEFAULT_CANNOT_ANSWER);
     }
 
     /** Products answered from the catalogue: the list, the prices or the stock */
     public function catalogue(string $kind, array $lines, int $more): string
     {
-        $head = match ($kind) {
-            'price' => "Harganya ya {$this->s()} 😊",
-            'stock' => "Stoknya ya {$this->s()} 😊",
-            default => "Produk yang tersedia ya {$this->s()} 😊",
-        };
+        $head = $this->text(match ($kind) { 'price' => 'catalogue_price', 'stock' => 'catalogue_stock', default => 'catalogue_list' });
         return $head . "\n" . implode("\n", $lines) . ($more > 0 ? "\n…dan {$more} produk lain" : '');
     }
 
     /** After the catalogue, when nothing is ordered yet */
     public function askWhich(): string
     {
-        return "Mau pesan yang mana {$this->s()}? Tulis nama barang dan jumlahnya ya 😊";
+        return $this->text('ask_which');
     }
 
-    /** A change to an order already made: the admin confirms (editable per merchant) */
+    /** A change to an order already made: the admin confirms */
     public function changeReceived(): string
     {
-        return $this->own($this->settings?->intake_change_reply, self::DEFAULT_CHANGE_REPLY);
+        return $this->text('change_received');
     }
 
     /** "Where is my order?" while no driver has it yet */
     public function stillProcessing(): string
     {
-        return "Pesanannya masih diproses ya {$this->s()}, nanti kami kabari saat driver sudah berangkat 😊";
+        return $this->text('still_processing');
     }
 
     /** "Where is my order?" while it is on the way and there is no tracking link to send */
     public function onTheWay(): string
     {
-        return "Pesanannya sedang dalam pengantaran ya {$this->s()}, mohon ditunggu 😊";
+        return $this->text('on_the_way');
     }
 
     /** "Where is my order?" after it was delivered */
     public function delivered(string $orderNumber, ?string $time): string
     {
-        return "Pesanan {$orderNumber} sudah diantar" . ($time ? " pukul {$time}" : '') . " ya {$this->s()}. Terima kasih 🙏";
+        return $this->text('delivered', ['no_pesanan' => $orderNumber, 'pukul' => $time ? " pukul {$time}" : '']);
     }
 
     public function voiceNote(): string
     {
-        return "Maaf {$this->s()}, kami belum bisa membaca pesan suara 🙏 Boleh diketik ya.";
+        return $this->text('voice_note');
     }
 
     public function handover(): string
     {
-        return "Baik {$this->s()}, admin kami yang lanjut bantu ya 🙏";
+        return $this->text('handover');
     }
 
     public function cancelled(): string
     {
-        return "Baik {$this->s()}, pesanannya dibatalkan ya. Kalau mau pesan lagi tinggal chat 😊";
+        return $this->text('cancelled');
     }
 
     public function reminder(): string
     {
-        return ucfirst($this->s()) . ', pesanannya mau dilanjut? 😊';
+        return $this->text('reminder');
+    }
+
+    /** The approved reply to one of the owner's custom questions */
+    public function custom(string $reply): string
+    {
+        return $this->fill($reply);
     }
 
     public static function rupiah(float $value): string
@@ -239,11 +239,20 @@ class IntakeReplies
         return 'Rp ' . number_format($value, 0, ',', '.');
     }
 
-    /** A merchant's own text (or the default), with {shop} filled in and kak turned into Bu/Pak when asked */
-    private function own(?string $text, string $default): string
+    /** A standard text: the merchant's approved wording, else the default (ChatbotTexts) */
+    private function text(string $key, array $vars = []): string
     {
-        $text = trim((string) $text) !== '' ? trim((string) $text) : $default;
-        return self::salute(str_replace('{shop}', $this->shop, $text), (string) $this->intake->salutation);
+        return $this->fill(ChatbotTexts::template((int) $this->intake->merchant_id, $key, $this->settings), $vars);
+    }
+
+    /** "kak" turned into Bu/Pak where asked, then the placeholders filled in (a filled-in value is never changed) */
+    private function fill(string $template, array $vars = []): string
+    {
+        $map = [];
+        foreach ($vars + ['toko' => $this->shop, 'shop' => $this->shop] as $name => $value) {
+            $map['{' . $name . '}'] = (string) $value;
+        }
+        return strtr(self::salute($template, (string) $this->intake->salutation), $map);
     }
 
     /** "kak" / "kakak" → "Bu" / "Ibu" or "Pak" / "Bapak" (whole words; always capitalised, as a polite form) */

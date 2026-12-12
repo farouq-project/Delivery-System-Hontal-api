@@ -1649,4 +1649,202 @@ class WhatsAppIntakeTest extends TestCase
         $this->travel($seconds)->seconds();
         Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
     }
+
+    // ── The owner's chatbot texts (Hontal shows the page and approves every change) ──
+
+    private function hontal(): User
+    {
+        return User::factory()->create(['role' => 'super_admin', 'merchant_id' => null]);
+    }
+
+    /** Hontal shows the page for the merchant; returns the Hontal admin */
+    private function chatbotPage(Merchant $merchant): User
+    {
+        $admin = $this->hontal();
+        $this->actingAs($admin)->postJson("/api/v1/admin/chatbot/merchants/{$merchant->id}/visibility", ['visible' => true, 'reason' => 'requested by owner'])->assertOk();
+        return $admin;
+    }
+
+    /** Every change waiting is approved by Hontal */
+    private function approveAll(User $admin): void
+    {
+        foreach ($this->actingAs($admin)->getJson('/api/v1/admin/chatbot/pending')->assertOk()->json('data') as $change) {
+            $this->actingAs($admin)->postJson("/api/v1/admin/chatbot/{$change['id']}/approve")->assertOk();
+        }
+    }
+
+    private function question(User $owner, array $data): void
+    {
+        $this->actingAs($owner)->postJson('/api/v1/chatbot/questions', $data)->assertCreated();
+    }
+
+    public function test_the_chatbot_page_is_hidden_until_hontal_shows_it_and_is_only_for_the_owner(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $this->actingAs($owner)->getJson('/api/v1/chatbot')->assertForbidden();
+        $this->assertFalse($this->actingAs($owner)->getJson('/api/v1/features')->json('data.chatbot_replies'));
+
+        $admin = $this->chatbotPage($merchant);
+        $this->assertTrue($this->actingAs($owner)->getJson('/api/v1/features')->json('data.chatbot_replies'));
+        $page = $this->actingAs($owner)->getJson('/api/v1/chatbot')->assertOk()->json('data');
+        $this->assertCount(count(\App\Services\Intake\ChatbotTexts::KEYS), $page['texts']);
+        $this->assertSame([], $page['questions']);
+        $this->assertSame('requested by owner', DB::table('merchant_admin_events')->where('setting', 'chatbot_replies')->value('reason'));
+
+        $dispatcher = User::factory()->create(['role' => 'dispatcher', 'merchant_id' => $merchant->id]);
+        $this->actingAs($dispatcher)->getJson('/api/v1/chatbot')->assertForbidden(); // the owner's page
+        $this->actingAs($owner)->getJson('/api/v1/admin/chatbot/pending')->assertForbidden(); // Hontal only
+
+        // Another merchant sees nothing of this one's texts
+        $this->question($owner, ['title' => 'Jam buka', 'phrases' => ['jam buka'], 'reply' => 'Buka 07.00 kak']);
+        [$merchantB, $ownerB] = $this->shop([], '2222', 'secret-b');
+        $this->chatbotPage($merchantB);
+        $this->assertSame([], $this->actingAs($ownerB)->getJson('/api/v1/chatbot')->json('data.questions'));
+        $id = $this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.questions.0.id');
+        $this->actingAs($ownerB)->putJson("/api/v1/chatbot/questions/{$id}", ['title' => 'Jam buka', 'phrases' => ['jam buka'], 'reply' => 'Buka 08.00'])->assertNotFound();
+
+        // Hidden again: no page (texts already approved stay in use)
+        $this->actingAs($admin)->postJson("/api/v1/admin/chatbot/merchants/{$merchant->id}/visibility", ['visible' => false])->assertOk();
+        $this->actingAs($owner)->getJson('/api/v1/chatbot')->assertForbidden();
+    }
+
+    public function test_an_owners_text_waits_for_hontals_approval_then_the_bot_uses_it(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $admin = $this->chatbotPage($merchant);
+
+        $this->actingAs($owner)->putJson('/api/v1/chatbot/texts/greeting', ['text' => 'Halo kak {nama} 😊'])->assertStatus(422); // unknown placeholder
+        $this->actingAs($owner)->putJson('/api/v1/chatbot/texts/confirm_shared', ['text' => 'Lokasinya benar kak?'])->assertStatus(422); // {alamat} must stay
+        $this->actingAs($owner)->putJson('/api/v1/chatbot/texts/greeting', ['text' => 'Selamat datang di {toko} kak 🙏 Mau pesan apa?'])->assertOk()
+            ->assertJsonPath('data.pending', 1);
+
+        // Waiting: the bot still says the old text
+        $this->say('halo');
+        $this->startOrder($owner);
+        $this->assertSame(IntakeReplies::DEFAULT_GREETING, $this->lastBot());
+
+        $change = $this->actingAs($admin)->getJson('/api/v1/admin/chatbot/pending')->json('data.0');
+        $this->assertSame([IntakeReplies::DEFAULT_GREETING, 'Selamat datang di {toko} kak 🙏 Mau pesan apa?'], [$change['current']['reply'], $change['proposed']['reply']]);
+        $this->actingAs($admin)->postJson("/api/v1/admin/chatbot/{$change['id']}/approve")->assertOk();
+        $this->assertCount(1, AdminAlert::withoutGlobalScopes()->where('kind', 'chatbot_review')->where('channel', 'in_app')->get());
+
+        $this->appReply('#stop');
+        $this->travel(1)->minute();
+        $this->say('halo lagi');
+        $this->startOrder($owner);
+        $this->assertSame('Selamat datang di Toko Segar kak 🙏 Mau pesan apa?', $this->lastBot()); // in use at once
+
+        // Back to the default, also replacing an older setting from Settings → WhatsApp
+        \App\Models\TenantWaSetting::forMerchant($merchant->id)->update(['intake_change_reply' => 'Siap kak 🙏']);
+        $this->actingAs($owner)->putJson('/api/v1/chatbot/texts/change_received', ['text' => ''])->assertOk()->assertJsonPath('data.pending', 1);
+        $this->approveAll($admin);
+        $this->assertNull(\App\Models\TenantWaSetting::forMerchant($merchant->id)->fresh()->intake_change_reply);
+        $text = collect($this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.texts'))->firstWhere('key', 'change_received');
+        $this->assertSame([IntakeReplies::DEFAULT_CHANGE_REPLY, false], [$text['current'], $text['customised']]);
+    }
+
+    public function test_a_rejected_change_keeps_the_live_text_and_shows_hontals_note(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $admin = $this->chatbotPage($merchant);
+        $this->question($owner, ['title' => 'COD', 'phrases' => ['bisa cod', 'bayar di tempat'], 'reply' => 'Bisa kak, bayar di tempat ya 😊']);
+        $this->approveAll($admin);
+
+        $id = $this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.questions.0.id');
+        $this->actingAs($owner)->putJson("/api/v1/chatbot/questions/{$id}", ['title' => 'COD', 'phrases' => ['bisa cod'], 'reply' => 'Bisa banget, transfer juga boleh'])->assertOk();
+        $change = $this->actingAs($admin)->getJson('/api/v1/admin/chatbot/pending')->json('data.0');
+        $this->actingAs($admin)->postJson("/api/v1/admin/chatbot/{$change['id']}/reject", ['note' => 'Transfer belum aktif untuk toko ini'])->assertOk();
+
+        $q = $this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.questions.0');
+        $this->assertSame(['Bisa kak, bayar di tempat ya 😊', true, null], [$q['reply'], $q['is_live'], $q['pending']]);
+        $this->assertSame(['rejected', 'Transfer belum aktif untuk toko ini', 'Bisa banget, transfer juga boleh'],
+            [$q['review']['decision'], $q['review']['note'], $q['review']['proposal']['reply']]);
+        $this->assertStringContainsString('Transfer belum aktif', AdminAlert::withoutGlobalScopes()->where('kind', 'chatbot_review')->latest('id')->value('body'));
+    }
+
+    public function test_an_owners_question_is_answered_by_the_bot_once_approved(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $admin = $this->chatbotPage($merchant);
+        $this->question($owner, ['title' => 'Jam buka', 'phrases' => ['jam buka', 'buka jam berapa', 'tutup jam berapa'], 'reply' => 'Kami buka setiap hari 07.00–17.00 kak 😊']);
+        $this->question($owner, ['title' => 'Ongkir', 'phrases' => ['ongkos kirim', 'ongkir'], 'reply' => 'Gratis ongkir untuk area {toko} kak']);
+        $this->question($owner, ['title' => 'COD', 'phrases' => ['bisa cod'], 'reply' => 'Bisa COD kak']);
+        $this->actingAs($owner)->postJson('/api/v1/chatbot/test', ['text' => 'kak jam buka sampai jam berapa?'])->assertOk()
+            ->assertJsonPath('data.now', null)->assertJsonPath('data.after_approval.title', 'Jam buka');
+
+        $this->say('halo kak');
+        $this->startOrder($owner);
+        $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
+        $this->say('jam bukanya sampai jam berapa kak?');
+        $this->assertCount(1, $this->ai->calls); // not approved yet: the model read it, the admin answers
+        $this->assertCount(1, $this->bot());
+
+        $this->approveAll($admin);
+        $this->say('kak jam buka sampai jam berapa?');
+        $this->assertCount(1, $this->ai->calls); // the owner's question: no model
+        $this->assertSame('Kami buka setiap hari 07.00–17.00 kak 😊', $this->bot()[1]);
+        $this->assertStringContainsString('Mau pesan apa', $this->lastBot()); // and its own question again
+        $this->say('ongkos krim brp kak?'); // a typo in a longer word is forgiven
+        $this->assertContains('Gratis ongkir untuk area Toko Segar kak', $this->bot());
+
+        // An order with a question in it is read by the model
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 2]));
+        $this->say('galon 2 ya kak, bisa cod?');
+        $this->assertCount(2, $this->ai->calls);
+        $this->assertNotContains('Bisa COD kak', $this->bot());
+        $this->assertSame(2.0, (float) $this->intake()->items[0]['quantity']);
+
+        // "Bu": the owner's "kak" follows the customer's wish
+        $this->intake()->update(['salutation' => 'bu']);
+        $this->say('ongkirnya berapa?');
+        $this->assertSame('Gratis ongkir untuk area Toko Segar Bu', array_values(array_filter($this->bot(), fn ($b) => str_starts_with($b, 'Gratis')))[1]);
+    }
+
+    public function test_a_question_without_a_chat_order_is_answered_without_pushing_an_order(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $admin = $this->chatbotPage($merchant);
+        $this->question($owner, ['title' => 'Jam buka', 'phrases' => ['jam buka'], 'reply' => 'Kami buka 07.00–17.00 kak 😊']);
+        $this->approveAll($admin);
+
+        $this->say('permisi kak, jam buka toko sampai jam berapa ya?');
+        $this->assertSame(["Halo kak 😊\n\nKami buka 07.00–17.00 kak 😊"], $this->bot()); // only the answer
+        $this->assertSame('question', $this->intake()->started_by);
+        $this->assertSame([], $this->ai->calls);
+
+        $this->later(70);
+        $this->assertCount(1, $this->bot()); // no "pesanannya mau dilanjut?"
+        $this->later(300);
+        $this->assertSame('expired', $this->intake()->status);
+        $this->assertCount(0, $this->alerts('intake_expired')); // nothing to tell the admin
+
+        // Asked again later: answered again, and an order after it is taken by the bot
+        $this->say('kak jam buka?');
+        $this->assertCount(2, $this->bot());
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 2]));
+        $this->say('mau pesan galon 2');
+        $this->assertStringContainsString('Mau dikirim ke alamat mana', $this->lastBot());
+    }
+
+    public function test_deleting_a_live_question_waits_for_hontal_and_an_unapproved_one_goes_at_once(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $admin = $this->chatbotPage($merchant);
+        $this->question($owner, ['title' => 'Jam buka', 'phrases' => ['jam buka'], 'reply' => 'Buka 07.00 kak']);
+        $this->approveAll($admin);
+        $this->question($owner, ['title' => 'Promo', 'phrases' => ['ada promo'], 'reply' => 'Belum ada promo kak']);
+        $this->actingAs($owner)->postJson('/api/v1/chatbot/questions', ['title' => 'x', 'phrases' => ['kak'], 'reply' => 'y'])->assertStatus(422); // too vague
+
+        [$live, $draft] = $this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.questions');
+        $this->actingAs($owner)->deleteJson("/api/v1/chatbot/questions/{$draft['id']}")->assertOk();
+        $this->actingAs($owner)->deleteJson("/api/v1/chatbot/questions/{$live['id']}")->assertOk();
+        $questions = $this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.questions');
+        $this->assertCount(1, $questions); // the draft is gone; the live one waits
+        $this->assertSame('delete', $questions[0]['pending']['action']);
+
+        $this->say('jam buka kak?'); // still answered until Hontal approves
+        $this->assertSame(["Halo kak 😊\n\nBuka 07.00 kak"], $this->bot());
+        $this->approveAll($admin);
+        $this->assertSame([], $this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.questions'));
+    }
 }

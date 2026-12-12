@@ -23,8 +23,8 @@ final class CatalogueQuestions
         'pricelist' => 'katalog', 'katalognya' => 'katalog', 'menunya' => 'menu', 'msh' => 'masih', 'tersedia' => 'ready',
     ];
 
-    /** Words around a product question that are not a product */
-    private const FILLERS = [
+    /** Words around a product question that are not a product (also used by CustomQuestions) */
+    public const FILLERS = [
         'harga', 'berapa', 'stok', 'ready', 'ada', 'masih', 'apa', 'saja', 'yang', 'ya', 'yah', 'kak', 'ka', 'kk', 'min', 'admin', 'sis', 'gan',
         'pak', 'bu', 'mas', 'mba', 'mbak', 'teh', 'aa', 'sih', 'dong', 'deh', 'nih', 'ini', 'itu', 'tuh', 'nya', 'kah', 'untuk', 'buat',
         'per', 'satu', 'sekarang', 'skrg', 'hari', 'gak', 'ga', 'nggak', 'tidak', 'belum', 'sudah', 'udah', 'mau', 'tanya', 'nanya', 'boleh',
@@ -96,6 +96,18 @@ final class CatalogueQuestions
         return [array_values(array_unique($ids)), (bool) $left];
     }
 
+    /** A product of the shop is named in the message ("galon 2", "telurnya 3 kg") */
+    public static function mentionsProduct(string $text, array $entries): bool
+    {
+        $words = self::words($text);
+        foreach ($entries as $e) {
+            if (array_intersect(self::nameWords($e['product']), $words)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** "Telur Omega (tray)" → telur, omega; "Aqua Galon 19L" → aqua, galon */
     private static function nameWords(string $product): array
     {
@@ -103,7 +115,8 @@ final class CatalogueQuestions
         return array_values(array_filter($tokens, fn ($t) => mb_strlen($t) >= 3 && !in_array($t, ['kg', 'ml', 'pcs', 'isi', 'ulang'], true)));
     }
 
-    private static function words(string $text): array
+    /** Lower-case words, with common short forms spelled out and "telurnya" → telur */
+    public static function words(string $text): array
     {
         $out = [];
         foreach (preg_split('/[^\p{L}\p{N}]+/u', mb_strtolower($text), -1, PREG_SPLIT_NO_EMPTY) as $w) {
