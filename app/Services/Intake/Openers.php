@@ -32,6 +32,24 @@ final class Openers
 
     private const MAX_WORDS = 15;
 
+    /** Openers that say the customer wants to order (not only a greeting) */
+    private const ORDER_WORDS = ['pesan', 'pesen', 'psn', 'pesanan', 'pemesanan', 'order', 'oder', 'ordr', 'orderan', 'beli', 'bli', 'belanja'];
+
+    /** An opener that says the customer wants to order ("kak mau pesan", "bisa order?"), not only a greeting ("pagi kak") */
+    public static function ordering(string $text): bool
+    {
+        if (!self::only($text)) {
+            return false;
+        }
+        foreach (preg_split('/[^\p{L}\p{N}]+/u', mb_strtolower($text), -1, PREG_SPLIT_NO_EMPTY) as $word) {
+            $word = self::squeeze($word);
+            if (in_array($word, self::ORDER_WORDS, true) || (strlen($word) >= 5 && self::nearly($word, ['pesanan', 'pemesanan', 'orderan', 'belanja']))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** @var array{0: array<string, true>, 1: array<string, true>, 2: list<string>}|null */
     private static ?array $words = null;
 

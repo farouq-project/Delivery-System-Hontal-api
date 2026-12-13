@@ -206,8 +206,28 @@ class ChatbotReplyService
         })->values()->all();
     }
 
+    /**
+     * Hontal approves several changes at once: each merchant's owner hears it in one alert.
+     *
+     * @param list<int> $ids
+     */
+    public function approveMany(array $ids, User $admin): int
+    {
+        $rows = ChatbotReply::withoutGlobalScopes()->whereIn('id', $ids)->whereNotNull('pending_action')->orderBy('submitted_at')->get();
+        $names = $rows->mapWithKeys(fn (ChatbotReply $r) => [$r->id => $this->name($r)]); // before a deleted one goes
+        foreach ($rows as $row) {
+            $this->approve($row, $admin, false);
+        }
+        foreach ($rows->groupBy('merchant_id') as $merchantId => $group) {
+            $list = $group->map(fn (ChatbotReply $r) => '"' . $names[$r->id] . '"')->implode(', ');
+            $this->tell((int) $merchantId, $group->count() === 1 ? 'Perubahan teks chatbot disetujui' : "{$group->count()} perubahan teks chatbot disetujui",
+                Str::limit($list, 400) . ' sudah dipakai chatbot.');
+        }
+        return $rows->count();
+    }
+
     /** Hontal approves: the bot uses the new text from its next message */
-    public function approve(ChatbotReply $row, User $admin): void
+    public function approve(ChatbotReply $row, User $admin, bool $tell = true): void
     {
         $merchantId = (int) $row->merchant_id;
         DB::transaction(function () use ($row, $admin, $merchantId) {
@@ -231,7 +251,9 @@ class ChatbotReplyService
             $row->update($live + self::NO_PENDING + ['last_decision' => 'approved', 'review_note' => null, 'reviewed_by' => $admin->id, 'reviewed_at' => now()]);
         });
         ChatbotTexts::forget($merchantId);
-        $this->tell($merchantId, 'Perubahan teks chatbot disetujui', '"' . $this->name($row) . '" sudah dipakai chatbot.');
+        if ($tell) {
+            $this->tell($merchantId, 'Perubahan teks chatbot disetujui', '"' . $this->name($row) . '" sudah dipakai chatbot.');
+        }
     }
 
     /** Hontal rejects, with a note: the live text stays; the proposal is kept for the owner to correct */

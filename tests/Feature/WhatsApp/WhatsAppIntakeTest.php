@@ -1847,4 +1847,113 @@ class WhatsAppIntakeTest extends TestCase
         $this->approveAll($admin);
         $this->assertSame([], $this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.questions'));
     }
+
+    // ── The order form for a first-time customer, and starting by itself ──
+
+    public function test_a_first_time_customer_gets_the_order_form_and_one_reply_fills_the_order(): void
+    {
+        [, $owner] = $this->shop(['intake_order_form' => true]);
+        $this->geocodes['Jl. Mawar No. 12, depan masjid'] = ['formatted_address' => 'Jl. Mawar No.12, Ujungberung, Bandung', 'place_id' => 'm12',
+            'geometry' => ['location' => ['lat' => -6.913, 'lng' => 107.697], 'location_type' => 'ROOFTOP'], 'types' => ['street_address']];
+        $this->say('halo kak mau pesan');
+        $this->startOrder($owner);
+        $form = $this->lastBot();
+        $this->assertStringStartsWith('Baik kak, untuk pemesanan mohon bantu dilengkapi', $form); // no "Mau pesan apa"
+        $this->assertStringContainsString("Nama:\nProduk dan jumlah:\nAlamat:", $form);
+        $this->assertSame([], $this->ai->calls);
+
+        // The customer copies the form: its hints are not read as their words
+        $this->ai->will(['intent' => 'order', 'customer_name' => 'Rina', 'address_text' => 'Jl. Mawar No. 12, depan masjid', 'notes' => 'taruh di teras',
+            'items' => [['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 2, 'unit' => null, 'action' => 'add']]]);
+        $this->say("Nama: Rina\nProduk dan jumlah: galon 2\nAlamat: (tulis juga patokannya jika ada) Jl. Mawar No. 12, depan masjid\nSpecial request: (dikirim besok / disimpan di atas meja / extra kerupuk, dll) taruh di teras");
+        $read = $this->ai->calls[0]['messages'][0];
+        $this->assertStringNotContainsString('dikirim besok', $read);
+        $this->assertStringNotContainsString('patokannya', $read);
+        $this->assertStringContainsString('form', $this->ai->calls[0]['asked']);
+        $this->assertCount(1, $this->ai->calls); // the whole order in one reading
+
+        // Then as usual: the prices, the pin to confirm, the summary
+        $this->assertStringContainsString('Titik di peta di atas sudah sesuai', $this->lastBot());
+        $this->assertStringContainsString('Rp 40.000', implode("\n", $this->bot()));
+        $this->tap('loc:yes');
+        $intake = $this->intake();
+        $this->assertSame(['Rina', 'taruh di teras', 'awaiting_confirmation'], [$intake->customer_name, $intake->notes, $intake->status]);
+        $this->assertStringContainsString('Ringkasan pesanan', $this->lastBot()); // no name or address asked one by one
+    }
+
+    public function test_the_order_form_is_only_for_new_customers_who_want_to_order_and_only_when_switched_on(): void
+    {
+        [$merchant, $owner] = $this->shop(['intake_order_form' => true, 'intake_auto_start_minutes' => 5]);
+        Customer::create(['ulid' => (string) Str::ulid(), 'merchant_id' => $merchant->id, 'customer_name' => 'Bu Sari', 'phone' => '081200001234',
+            'default_address' => 'Jl. Mawar 3', 'default_latitude' => -6.912, 'default_longitude' => 107.695]);
+        $this->say('halo kak mau pesan');
+        $this->startOrder($owner);
+        $this->assertSame(IntakeReplies::DEFAULT_GREETING, $this->lastBot()); // a known customer: the usual questions
+
+        // A new customer who only greets: the usual greeting; the form once they say they want to order
+        $this->say2('pagi kak');
+        $this->travel(6)->minutes();
+        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
+        $chatB = WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_id', '6281200005678')->latest('id')->firstOrFail();
+        $botB = fn () => WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $chatB->id)->where('event', 'intake_bot')->orderBy('id')->pluck('body')->all();
+        $this->assertSame([IntakeReplies::DEFAULT_GREETING], $botB());
+        $this->say2('mau pesan kak');
+        $this->assertStringStartsWith('Baik kak, untuk pemesanan', last($botB()));
+        $this->say2('mau pesan kak');
+        $this->assertStringNotContainsString('untuk pemesanan mohon', last($botB())); // the form once per chat order
+    }
+
+    public function test_the_bot_starts_by_itself_when_nobody_takes_up_an_order_message(): void
+    {
+        $this->shop(['intake_auto_start_minutes' => 5]);
+        $this->say('kak mau pesan');
+        $this->later(4);
+        $this->assertSame([], $this->bot()); // the admin still has time
+        $this->later(2);
+        $this->assertSame('auto', $this->intake()->started_by);
+        $this->assertSame([IntakeReplies::DEFAULT_GREETING], $this->bot());
+        $this->assertSame([], $this->ai->calls); // an opener needs no model
+    }
+
+    public function test_the_bot_does_not_start_by_itself_after_an_admin_reply_or_for_a_complaint(): void
+    {
+        $this->shop(['intake_auto_start_minutes' => 5]);
+        $this->say('kak mau pesan');
+        $this->appReply('Iya kak, mau pesan apa?'); // the admin took it up
+        $this->later(6);
+        $this->assertSame(0, WaIntake::withoutGlobalScope(MerchantScope::class)->count());
+
+        $this->say('kak telur kemarin pecah 2, gimana ya?');
+        $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);
+        $this->later(6);
+        $this->assertSame(0, WaIntake::withoutGlobalScope(MerchantScope::class)->count()); // a complaint stays with the admin
+        $this->assertCount(1, $this->ai->calls);
+
+        // Two messages: only the latest one's turn counts, and the model reads both
+        $this->say('kak');
+        $this->later(2);
+        $this->ai->will(['intent' => 'order']);
+        $this->say('bisa antar galon hari ini?');
+        $this->later(4); // 6 minutes after "kak": its turn has passed (a later message came)
+        $this->assertSame(0, WaIntake::withoutGlobalScope(MerchantScope::class)->count());
+        $this->later(2);
+        $this->assertSame('auto', $this->intake()->started_by);
+    }
+
+    public function test_hontal_approves_several_changes_at_once_and_the_owner_hears_it_once(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $admin = $this->chatbotPage($merchant);
+        $this->question($owner, ['title' => 'Jam buka', 'phrases' => ['jam buka'], 'reply' => 'Buka 07.00 kak']);
+        $this->question($owner, ['title' => 'COD', 'phrases' => ['bisa cod'], 'reply' => 'Bisa COD kak']);
+        $this->actingAs($owner)->putJson('/api/v1/chatbot/texts/ask_name', ['text' => 'Boleh tahu atas nama siapa kak?'])->assertOk();
+        $ids = collect($this->actingAs($admin)->getJson('/api/v1/admin/chatbot/pending')->json('data'))->pluck('id');
+
+        $this->actingAs($admin)->postJson('/api/v1/admin/chatbot/approve', ['ids' => $ids->take(2)->all()])->assertOk()->assertJsonCount(1, 'data');
+        $alerts = AdminAlert::withoutGlobalScopes()->where('kind', 'chatbot_review')->where('channel', 'in_app')->get();
+        $this->assertCount(1, $alerts);
+        $this->assertSame('2 perubahan teks chatbot disetujui', $alerts->first()->title);
+        $this->assertCount(2, collect($this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.questions'))->where('is_live', true));
+        $this->actingAs($owner)->postJson('/api/v1/admin/chatbot/approve', ['ids' => $ids->all()])->assertForbidden(); // Hontal only
+    }
 }

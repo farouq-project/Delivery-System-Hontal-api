@@ -43,6 +43,12 @@ class IntakeReplies
         return $this->text('hello');
     }
 
+    /** A first-time customer who wants to order: everything asked at once */
+    public function orderForm(): string
+    {
+        return $this->text('order_form');
+    }
+
     public function askItems(): string
     {
         return $this->text('ask_items');

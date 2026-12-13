@@ -45,6 +45,9 @@ final class ChatbotTexts
         'ask_which' => ['group' => 'Produk', 'label' => 'Setelah daftar produk', 'hint' => 'Di bawah daftar produk, bila pelanggan belum memesan apa pun.',
             'default' => 'Mau pesan yang mana kak? Tulis nama barang dan jumlahnya ya 😊'],
 
+        'order_form' => ['group' => 'Pesanan', 'label' => 'Formulir pesanan (pelanggan baru)',
+            'hint' => 'Untuk pelanggan baru yang mau pesan (bila formulir dinyalakan di Pengaturan): semua data diminta sekaligus.',
+            'default' => "Baik kak, untuk pemesanan mohon bantu dilengkapi ya kak 😊\n\nNama:\nProduk dan jumlah:\nAlamat: (tulis juga patokannya jika ada)\nSpecial request: (dikirim besok / disimpan di atas meja / extra kerupuk, dll)"],
         'ask_items' => ['group' => 'Pesanan', 'label' => 'Menanyakan barang', 'hint' => 'Saat bot menanyakan lagi mau pesan apa.',
             'default' => 'Mau pesan apa kak? Tulis nama barang dan jumlahnya ya 😊'],
         'ask_quantity' => ['group' => 'Pesanan', 'label' => 'Menanyakan jumlah', 'hint' => 'Saat jumlah barang belum disebut.',

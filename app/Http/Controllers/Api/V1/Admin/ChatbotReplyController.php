@@ -57,6 +57,14 @@ class ChatbotReplyController extends Controller
         return response()->json(['data' => $this->service->pending()]);
     }
 
+    /** Approve the selected changes at once */
+    public function approveMany(Request $request): JsonResponse
+    {
+        $data = $request->validate(['ids' => 'required|array|min:1|max:200', 'ids.*' => 'integer']);
+        $this->service->approveMany($data['ids'], $request->user());
+        return response()->json(['data' => $this->service->pending()]);
+    }
+
     public function reject(Request $request, int $id): JsonResponse
     {
         $data = $request->validate(['note' => 'required|string|min:3|max:500']);

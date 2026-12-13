@@ -86,6 +86,8 @@ class WhatsAppSettingsController extends Controller
             'payment_gateway_client_key' => 'sometimes|nullable|string|max:200',
             'payment_gateway_sandbox'  => 'sometimes|boolean',
             'intake_followup_ai_cap'   => 'sometimes|integer|min:1|max:50',
+            'intake_order_form'        => 'sometimes|boolean',
+            'intake_auto_start_minutes' => 'sometimes|nullable|integer|min:1|max:60',
             'intake_reply_delay_min'   => 'sometimes|integer|min:0|max:600',
             'intake_reply_delay_max'   => 'sometimes|integer|min:0|max:600',
             'intake_remind_minutes'    => 'sometimes|integer|min:1|max:1380',
@@ -533,6 +535,8 @@ class WhatsAppSettingsController extends Controller
                                          'intake_greeting', 'intake_bot_reply', 'intake_cannot_answer', 'intake_change_reply'])
                 + [
                     'intake_followup_ai_cap' => (int) ($settings->intake_followup_ai_cap ?? 10),
+                    'intake_order_form' => (bool) $settings->intake_order_form,
+                    'intake_auto_start_minutes' => $settings->intake_auto_start_minutes ? (int) $settings->intake_auto_start_minutes : null,
                     'intake_reply_delay_min' => (int) ($settings->intake_reply_delay_min ?? 90),
                     'intake_reply_delay_max' => (int) ($settings->intake_reply_delay_max ?? 150),
                     'intake_remind_minutes' => \App\Services\Intake\IntakeEngine::silenceMinutes($settings)[0],

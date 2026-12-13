@@ -3,6 +3,7 @@
 namespace App\Http\Controllers\Api\Webhooks;
 
 use App\Http\Controllers\Controller;
+use App\Jobs\AutoStartIntake;
 use App\Jobs\CheckIntakeKeyword;
 use App\Models\Customer;
 use App\Models\Scopes\MerchantScope;
@@ -214,7 +215,22 @@ class WhatsAppWebhookController extends Controller
             }
             if (!$reply) {
                 $this->intakeKeyword($account, $conversation, $message);
+                $this->autoStartLater($conversation, $message);
             }
+        }
+    }
+
+    /** The bot may start by itself when nobody takes this message up within the merchant's minutes */
+    private function autoStartLater(WaConversation $conversation, WaMessage $message): void
+    {
+        try {
+            $settings = TenantWaSetting::forMerchant((int) $conversation->merchant_id);
+            $minutes = (int) $settings->intake_auto_start_minutes;
+            if ($minutes > 0 && $settings->intakes() && $message->type === 'text' && !WaIntake::activeFor($conversation->id)) {
+                AutoStartIntake::dispatch($message->id)->delay(now()->addMinutes($minutes));
+            }
+        } catch (\Throwable $e) {
+            report($e);
         }
     }
 

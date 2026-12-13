@@ -375,6 +375,7 @@ Route::prefix('v1')->group(function () {
             Route::get('merchants/{merchant}',            [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'merchant'])->whereNumber('merchant');
             Route::post('merchants/{merchant}/visibility', [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'visibility'])->whereNumber('merchant');
             Route::get('pending',                         [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'pending']);
+            Route::post('approve',                        [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'approveMany']);
             Route::post('{id}/approve',                   [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'approve'])->whereNumber('id');
             Route::post('{id}/reject',                    [\App\Http\Controllers\Api\V1\Admin\ChatbotReplyController::class, 'reject'])->whereNumber('id');
         });

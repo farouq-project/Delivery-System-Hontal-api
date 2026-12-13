@@ -85,6 +85,7 @@ class IntakeEngine
         'payment' => 'How would you like to pay?', 'confirm' => 'Is this order summary right? (yes/no)',
         'change' => 'What would you like to change?', 'payment_proof' => 'Please send the transfer proof photo.',
         'address_detail' => 'Please add address details: block / house number and a landmark.',
+        'form' => 'Please fill in this order form: name, products and quantities, address (with a landmark), special requests (delivery day or notes).',
     ];
 
     private const HANDOVER_REASONS = [
@@ -114,6 +115,7 @@ class IntakeEngine
     private bool $changed = false;  // the order details changed
     private bool $chatty = false;   // ...only small talk
     private bool $quiet = false;    // nothing to ask back (e.g. a tracking question was answered)
+    private bool $ordering = false; // the customer said they want to order ("mau pesan kak")
     private bool $said = false;     // the bot already sent something
     private ?string $asked = null;  // the question already asked in this run
     private ?string $prefix = null; // the greeting, put in front of the first message
@@ -242,6 +244,71 @@ class IntakeEngine
             $this->count($intake, $x->usage);
         }
         $this->scheduler->nudge($intake);
+    }
+
+    /**
+     * Nobody took up a customer's message within the merchant's minutes (no "Start order", no
+     * reply from the admin, not marked handled): when it greets or is about ordering, the bot
+     * starts by itself and answers what the customer wrote since the admin last wrote. Anything
+     * else (a complaint, a question for the shop) stays with the admin and their usual alerts.
+     * Only the customer's latest message decides; an earlier one's turn has passed.
+     */
+    public function autoStart(int $messageId): void
+    {
+        $this->fresh();
+        $message = WaMessage::withoutGlobalScope(MerchantScope::class)->find($messageId);
+        $conversation = $message ? WaConversation::withoutGlobalScope(MerchantScope::class)->find($message->wa_conversation_id) : null;
+        if (!$message || !$conversation || !Cache::add("wa-intake-auto:{$messageId}", 1, now()->addDay())) {
+            return;
+        }
+        $settings = TenantWaSetting::forMerchant((int) $conversation->merchant_id);
+        if (!$settings->intakes() || !$settings->intake_auto_start_minutes || WaIntake::activeFor($conversation->id)
+            || $this->followUpIntake($conversation->id)?->followupPaused()) {
+            return;
+        }
+        $chat = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id);
+        $latest = (int) (clone $chat)->where('direction', 'inbound')->whereNotIn('type', WaMessage::NON_CONTENT_TYPES)->max('id');
+        $adminLast = (int) (clone $chat)->where('direction', 'outbound')->whereIn('event', ['app_reply', 'reply'])->max('id');
+        if ($latest !== $message->id || $adminLast > $message->id
+            || ($conversation->handled_at && $conversation->handled_at->gte($message->created_at))) {
+            return;
+        }
+        $texts = (clone $chat)->where('direction', 'inbound')->where('type', 'text')->where('id', '>', $adminLast)
+            ->where('created_at', '>=', now()->subMinutes((int) config('intake.lookback_minutes', 120)))->orderBy('id')->get()
+            ->filter(fn (WaMessage $m) => Pleasantries::needsReply('text', (string) $m->body))->values();
+        if ($texts->isEmpty() || !$this->aboutOrdering((int) $conversation->merchant_id, trim($texts->pluck('body')->implode("\n")))) {
+            return;
+        }
+        try {
+            $intake = $this->start($conversation, 'auto', null, (int) $texts->first()->id);
+        } catch (IntakeException) {
+            return;
+        }
+        if ((int) $settings->intake_reply_delay_max > 0) {
+            $this->scheduler->nudge($intake); // "typing…", then the answer, like any delayed answer
+        } else {
+            $this->process($intake->id, true); // already in a queued job: answered now
+        }
+    }
+
+    /** A greeting or opener, or what the model reads as an order (a question or a complaint is not) */
+    private function aboutOrdering(int $merchantId, string $text): bool
+    {
+        if (Openers::only($text)) {
+            return true;
+        }
+        if ($this->overBudget($merchantId)) {
+            return false;
+        }
+        [$provider, $model] = $this->ai->name();
+        try {
+            $x = $this->ai->extract($this->input($merchantId, null, collect(), [$text]));
+        } catch (AiException $e) {
+            $this->logUsage($merchantId, null, $e->usage, $provider, $model, 'classify', $e->getMessage());
+            return false;
+        }
+        $this->logUsage($merchantId, null, $x->usage, $provider, $model, 'classify');
+        return !$x->wantsHuman && ($x->intent === 'order' || ($x->items && $x->intent !== 'question'));
     }
 
     // ───────────────────────────── Processing ─────────────────────────────
@@ -436,13 +503,14 @@ class IntakeEngine
         }
         if (Openers::only($text)) {
             $this->chatty = true; // "halo kak mau pesan bisa?": the bot asks what to order (or its question again)
+            $this->ordering = $this->ordering || Openers::ordering($text);
             return;
         }
         if ($intake->pending_question === 'address_detail' && ($no = QuickReply::yesNo($text)) === false) {
             $this->addressDetail($intake, null); // "gak ada": no details
             return;
         }
-        $x = $this->extract($intake, [$text]);
+        $x = $this->extract($intake, [$this->withoutFormHints($intake, $text)]);
         if ($x) {
             $this->apply($intake, $x, $last, $text);
         }
@@ -474,6 +542,9 @@ class IntakeEngine
         if ($x->wantsHuman) {
             $this->handover($intake, 'customer_asked');
             return;
+        }
+        if ($x->intent === 'order') {
+            $this->ordering = true;
         }
         switch ($x->intent) {
             case 'cancel':
@@ -895,7 +966,11 @@ class IntakeEngine
         $this->asked = $step;
         switch ($step) {
             case 'items':
-                if ($this->prefix !== null) { // the first message: the merchant's greeting asks what to order
+                if ($this->orderForm($intake)) { // a first-time customer who wants to order: everything at once
+                    $this->prefix = null;
+                    $intake->update(['retries' => ['form' => 1] + ($intake->retries ?? [])]);
+                    $this->say($intake, $r->orderForm());
+                } elseif ($this->prefix !== null) { // the first message: the merchant's greeting asks what to order
                     $this->prefix = null;
                     $this->say($intake, $r->greeting());
                 } else {
@@ -970,6 +1045,39 @@ class IntakeEngine
         }
         $this->alert($intake, 'intake_price', 'Barang belum ada di katalog',
             'belum ada harga di katalog untuk: ' . implode(', ', $names) . '. Bot belum membalas pelanggan: isi harganya di Pesanan Chat (bot lanjut sendiri) atau balas langsung.');
+    }
+
+    /**
+     * The order form (merchant switch, off by default): for a customer Hontal has no address for
+     * yet, once per chat order, when they said they want to order (or the admin started the
+     * order). Their filled-in form is read in one go; the bot then confirms the location and
+     * asks only what is still missing, as usual. A known customer gets the usual questions.
+     */
+    private function orderForm(WaIntake $intake): bool
+    {
+        if (!TenantWaSetting::forMerchant((int) $intake->merchant_id)->intake_order_form
+            || !empty(($intake->retries ?? [])['form']) || ($intake->items ?? [])) {
+            return false;
+        }
+        $customer = $this->customer($intake);
+        if ($customer?->default_latitude && $customer->default_address) {
+            return false; // a repeat customer: the usual questions, the saved address offered
+        }
+        return $this->ordering || in_array($intake->started_by, ['button', 'admin_command'], true);
+    }
+
+    /**
+     * A customer who copied the order form keeps its hints, e.g. "(dikirim besok / ...)": those are
+     * the shop's words, not a request (the model would read "besok" as the delivery day). Every
+     * bracketed hint of the merchant's form is taken out before the model reads the reply.
+     */
+    private function withoutFormHints(WaIntake $intake, string $text): string
+    {
+        if (empty(($intake->retries ?? [])['form'])) {
+            return $text;
+        }
+        preg_match_all('/\([^()]{3,}\)/u', ChatbotTexts::template((int) $intake->merchant_id, 'order_form'), $m);
+        return trim(str_replace($m[0], '', $text));
     }
 
     /** "Still being checked", at most every 15 minutes */
@@ -1714,7 +1822,7 @@ class IntakeEngine
     {
         $intake->update([
             'status' => 'collecting', 'handover_reason' => null, 'followup_quiet_until' => null,
-            'retries' => array_intersect_key($intake->retries ?? [], ['saved_offer' => 1, 'breakdown' => 1]),
+            'retries' => array_intersect_key($intake->retries ?? [], ['saved_offer' => 1, 'breakdown' => 1, 'form' => 1]),
             'last_processed_message_id' => max((int) $intake->last_processed_message_id, $this->answeredUpTo($intake)),
         ]);
     }
@@ -1941,7 +2049,7 @@ class IntakeEngine
                 'name' => $intake->customer_name, 'delivery_date' => $intake->delivery_date?->format('Y-m-d'),
                 'payment' => $intake->payment_method, 'notes' => $intake->notes,
             ] : (object) [],
-            'asked' => self::QUESTIONS[$intake?->pending_question ?? ''] ?? '-',
+            'asked' => self::QUESTIONS[$intake?->pending_question === 'items' && !empty(($intake->retries ?? [])['form']) ? 'form' : ($intake?->pending_question ?? '')] ?? '-',
             'history' => $history->all(),
             'messages' => array_values(array_map(fn ($t) => Str::limit($t, 1000), $texts)),
         ];
@@ -2006,7 +2114,7 @@ class IntakeEngine
     /** Per-run state back to its start (the engine may serve several runs) */
     private function fresh(): void
     {
-        $this->heard = $this->changed = $this->chatty = $this->quiet = $this->said = false;
+        $this->heard = $this->changed = $this->chatty = $this->quiet = $this->said = $this->ordering = false;
         $this->asked = $this->prefix = $this->lastMessage = null;
         $this->firstNew = PHP_INT_MAX;
     }
