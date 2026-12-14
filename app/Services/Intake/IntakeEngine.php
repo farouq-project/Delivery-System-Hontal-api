@@ -383,7 +383,7 @@ class IntakeEngine
         }
         $this->fresh();
         $this->prefix = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $intake->id)->where('event', 'intake_bot')->exists()
-            ? null : $this->replies($intake)->hello(); // replaced by the full greeting when the first question is "what to order"
+            ? null : (ChatbotTexts::enabled((int) $intake->merchant_id, 'hello') ? $this->replies($intake)->hello() : ''); // replaced by the full greeting when the first question is "what to order"
 
         $messages = WaMessage::withoutGlobalScope(MerchantScope::class)
             ->where('wa_conversation_id', $intake->wa_conversation_id)->where('direction', 'inbound')
@@ -460,7 +460,11 @@ class IntakeEngine
                 case 'voice':
                     $flush();
                     $this->heard = true;
-                    $this->say($intake, $this->replies($intake)->voiceNote());
+                    if (ChatbotTexts::enabled((int) $intake->merchant_id, 'voice_note')) {
+                        $this->say($intake, $this->replies($intake)->voiceNote());
+                    } else {
+                        $this->leaveForAdmin($m); // switched off: the admin listens and answers
+                    }
                     $this->quiet = true;
                     break;
                 default:
@@ -539,8 +543,17 @@ class IntakeEngine
                 }
                 return;
             }
-            $this->say($intake, $this->replies($intake)->botDisclosure());
+            $disclose = ChatbotTexts::enabled((int) $intake->merchant_id, 'bot_disclosure');
+            if ($disclose) {
+                $this->say($intake, $this->replies($intake)->botDisclosure());
+            } elseif ($last) {
+                $this->leaveForAdmin($last); // switched off: the admin answers it themselves
+            }
             if ($x->intent !== 'order' && !$x->items) {
+                if (!$disclose) {
+                    $this->quiet = true;
+                    return;
+                }
                 $this->chatty = true;
             }
         }
@@ -851,7 +864,9 @@ class IntakeEngine
             }
         }
         $intake->update(['status' => 'payment_review', 'payment_proof_path' => $path, 'payment_proof_message_id' => $m->id, 'pending_question' => null]);
-        $this->say($intake, $this->replies($intake)->proofReceived());
+        if (ChatbotTexts::enabled((int) $intake->merchant_id, 'proof_received')) {
+            $this->say($intake, $this->replies($intake)->proofReceived());
+        }
         $this->alert($intake, 'intake_payment', 'Bukti transfer perlu dicek',
             'bukti transfer ' . IntakeReplies::rupiah((float) $intake->total) . ' sudah dikirim. Cek lalu tandai lunas agar pesanan dibuat'
             . ($path ? '.' : ' (foto tidak bisa diunduh, lihat di WhatsApp).'));
@@ -946,7 +961,7 @@ class IntakeEngine
             return 'area';
         }
         if (in_array($intake->location_source, ['sharelock', 'maps_link'], true) && !$intake->address_detail
-            && empty(($intake->retries ?? [])['detail_asked'])) {
+            && empty(($intake->retries ?? [])['detail_asked']) && ChatbotTexts::enabled((int) $intake->merchant_id, 'ask_address_detail')) {
             return 'address_detail';
         }
         if (!$intake->customer_id && !$intake->customer_name) {
@@ -1060,7 +1075,7 @@ class IntakeEngine
      */
     private function orderForm(WaIntake $intake): bool
     {
-        if (!TenantWaSetting::forMerchant((int) $intake->merchant_id)->intake_order_form
+        if (!ChatbotTexts::enabled((int) $intake->merchant_id, 'order_form')
             || !empty(($intake->retries ?? [])['form']) || ($intake->items ?? [])) {
             return false;
         }
@@ -1088,7 +1103,7 @@ class IntakeEngine
     /** "Still being checked", at most every 15 minutes */
     private function hold(WaIntake $intake): void
     {
-        if (Cache::add("wa-intake-hold:{$intake->id}", 1, now()->addMinutes(15))) {
+        if (ChatbotTexts::enabled((int) $intake->merchant_id, 'still_waiting') && Cache::add("wa-intake-hold:{$intake->id}", 1, now()->addMinutes(15))) {
             $this->say($intake, $this->replies($intake)->stillWaiting());
         }
     }
@@ -1277,7 +1292,7 @@ class IntakeEngine
         $intake->update(['status' => 'handed_over', 'handover_reason' => $reason, 'pending_question' => null, 'waiting_since' => null,
                          'reply_due_at' => null, 'reply_nudge' => false]);
         $this->prefix = null; // never "Halo kak" and the handover in one message
-        if ($tell !== false && $reason !== 'window_closed') {
+        if ($tell !== false && $reason !== 'window_closed' && (is_string($tell) || ChatbotTexts::enabled((int) $intake->merchant_id, 'handover'))) {
             $this->say($intake, is_string($tell) ? $tell : $this->replies($intake)->handover());
         }
         if ($alertNow && !in_array($reason, ['admin_replied', 'admin_stop'], true)) {
@@ -1290,7 +1305,7 @@ class IntakeEngine
     private function cancel(WaIntake $intake, bool $byCustomer): void
     {
         $intake->update(['status' => 'cancelled', 'closed_at' => now(), 'pending_question' => null, 'waiting_since' => null]);
-        if ($byCustomer) {
+        if ($byCustomer && ChatbotTexts::enabled((int) $intake->merchant_id, 'cancelled')) {
             $this->say($intake, $this->replies($intake)->cancelled());
         }
     }
@@ -1464,7 +1479,11 @@ class IntakeEngine
         } elseif ($x->intent === 'order') {
             $this->newOrder($intake, $texts->first()); // "mau order lagi dong": a new chat order
         } elseif ($x->asksIfBot) {
-            $this->say($intake, $r->botDisclosure());
+            if (ChatbotTexts::enabled((int) $intake->merchant_id, 'bot_disclosure')) {
+                $this->say($intake, $r->botDisclosure());
+            } else {
+                $this->leaveForAdmin($texts->last());
+            }
         } elseif ($x->intent === 'question' && $x->shopMustAnswer) {
             $this->followUpHandover($intake, $order, 'cannot_answer', null, $text, $texts->last());
         } else {
@@ -1476,13 +1495,14 @@ class IntakeEngine
     private function orderStatus(WaIntake $intake, DeliveryOrder $order, WaMessage $question): void
     {
         $r = $this->replies($intake);
+        $on = fn (string $key) => ChatbotTexts::enabled((int) $intake->merchant_id, $key);
         if ($order->status === 'pending') {
-            $this->say($intake, $r->stillProcessing());
+            $on('still_processing') ? $this->say($intake, $r->stillProcessing()) : $this->leaveForAdmin($question);
             return;
         }
         if ($order->status === 'delivered') {
             $at = $order->delivered_at ? Carbon::parse($order->delivered_at)->setTimezone($this->tz($intake))->format('H:i') : null;
-            $this->say($intake, $r->delivered((string) $order->order_number, $at));
+            $on('delivered') ? $this->say($intake, $r->delivered((string) $order->order_number, $at)) : $this->leaveForAdmin($question);
             return;
         }
         $account = WaAccount::withoutGlobalScope(MerchantScope::class)->find($intake->wa_account_id);
@@ -1490,7 +1510,7 @@ class IntakeEngine
         $this->send->aboutToSpeak($intake); // the link or the "on the way" text follows
         $sent = $account && $conversation ? app(TrackingAutoReply::class)->linkFor($account, $conversation, $order, $question) : null;
         if (!$sent) {
-            $this->say($intake, $r->onTheWay()); // tracking off, or the link went out minutes ago
+            $on('on_the_way') ? $this->say($intake, $r->onTheWay()) : $this->leaveForAdmin($question); // tracking off, or the link went out minutes ago
         }
     }
 
@@ -1562,7 +1582,7 @@ class IntakeEngine
         if ($askWhich && $intake->isOpen()) {
             $intake->update(['pending_question' => 'items', 'status' => 'collecting']);
             $this->asked = 'items';
-            $this->say($intake, $answer . "\n\n" . $r->askWhich());
+            $this->say($intake, ChatbotTexts::enabled((int) $intake->merchant_id, 'ask_which') ? $answer . "\n\n" . $r->askWhich() : $answer);
             return true;
         }
         $this->say($intake, $answer);
@@ -2001,7 +2021,7 @@ class IntakeEngine
         $idle = !($intake->items ?? []) && $intake->pending_question === null; // only a question was answered: nothing to follow up
         if ($what === 'remind') {
             $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->find($intake->wa_conversation_id);
-            if (!$idle && !$intake->reminded_at && $conversation?->windowOpen()) {
+            if (!$idle && !$intake->reminded_at && $conversation?->windowOpen() && ChatbotTexts::enabled((int) $intake->merchant_id, 'reminder')) {
                 $intake->update(['reminded_at' => now()]);
                 $this->say($intake, $this->replies($intake)->reminder());
             }
@@ -2152,7 +2172,8 @@ class IntakeEngine
     private function withPrefix(string $text): string
     {
         $this->said = true;
-        if ($this->prefix === null) {
+        if ($this->prefix === null || $this->prefix === '') {
+            $this->prefix = null; // '' = the opener switched off
             return $text;
         }
         $text = $this->prefix === $text ? $text : $this->prefix . "\n\n" . $text;

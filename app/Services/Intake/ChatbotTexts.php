@@ -31,9 +31,9 @@ final class ChatbotTexts
     public const KEYS = [
         'greeting' => ['group' => 'Mulai', 'label' => 'Pesan pertama', 'hint' => 'Saat bot mulai melayani dan menanyakan mau pesan apa.',
             'default' => IntakeReplies::DEFAULT_GREETING, 'legacy' => 'intake_greeting'],
-        'hello' => ['group' => 'Mulai', 'label' => 'Sapaan pembuka', 'hint' => 'Di depan jawaban pertama bot, bila pelanggan langsung menyebut pesanannya.',
+        'hello' => ['optional' => true, 'default_on' => true, 'off' => 'Tidak ada sapaan pembuka: bot langsung menjawab.', 'group' => 'Mulai', 'label' => 'Sapaan pembuka', 'hint' => 'Di depan jawaban pertama bot, bila pelanggan langsung menyebut pesanannya.',
             'default' => 'Halo kak 😊'],
-        'bot_disclosure' => ['group' => 'Mulai', 'label' => 'Jawaban "ini bot ya?"', 'hint' => 'Saat pelanggan bertanya apakah yang membalas bot. Harus jujur: bot bukan orang.',
+        'bot_disclosure' => ['optional' => true, 'default_on' => true, 'off' => 'Bot tidak menjawab pertanyaan "ini bot ya?": pesan menunggu admin (dengan pengingat).', 'group' => 'Mulai', 'label' => 'Jawaban "ini bot ya?"', 'hint' => 'Saat pelanggan bertanya apakah yang membalas bot. Harus jujur: bot bukan orang.',
             'default' => IntakeReplies::DEFAULT_BOT_REPLY, 'legacy' => 'intake_bot_reply'],
 
         'catalogue_list' => ['group' => 'Produk', 'label' => 'Judul daftar produk', 'hint' => 'Di atas daftar produk, harga dan stok ("ada produk apa saja?").',
@@ -42,10 +42,10 @@ final class ChatbotTexts
             'default' => 'Harganya ya kak 😊'],
         'catalogue_stock' => ['group' => 'Produk', 'label' => 'Judul daftar stok', 'hint' => 'Di atas daftar stok ("galon ready?").',
             'default' => 'Stoknya ya kak 😊'],
-        'ask_which' => ['group' => 'Produk', 'label' => 'Setelah daftar produk', 'hint' => 'Di bawah daftar produk, bila pelanggan belum memesan apa pun.',
+        'ask_which' => ['optional' => true, 'default_on' => true, 'off' => 'Setelah daftar produk bot tidak menanyakan mau pesan yang mana.', 'group' => 'Produk', 'label' => 'Setelah daftar produk', 'hint' => 'Di bawah daftar produk, bila pelanggan belum memesan apa pun.',
             'default' => 'Mau pesan yang mana kak? Tulis nama barang dan jumlahnya ya 😊'],
 
-        'order_form' => ['group' => 'Pesanan', 'label' => 'Formulir pesanan (pelanggan baru)',
+        'order_form' => ['optional' => true, 'default_on' => false, 'off' => 'Pelanggan baru ditanya satu per satu seperti biasa.', 'group' => 'Pesanan', 'label' => 'Formulir pesanan (pelanggan baru)',
             'hint' => 'Untuk pelanggan baru yang mau pesan (bila formulir dinyalakan di Pengaturan): semua data diminta sekaligus.',
             'default' => "Baik kak, untuk pemesanan mohon bantu dilengkapi ya kak 😊\n\nNama:\nProduk dan jumlah:\nAlamat: (tulis juga patokannya jika ada)\nSpecial request: (dikirim besok / disimpan di atas meja / extra kerupuk, dll)"],
         'ask_items' => ['group' => 'Pesanan', 'label' => 'Menanyakan barang', 'hint' => 'Saat bot menanyakan lagi mau pesan apa.',
@@ -56,15 +56,15 @@ final class ChatbotTexts
             'default' => 'Baik kak, mau ubah bagian mana? (barang, jumlah, alamat, hari antar atau pembayaran)'],
         'ask_name' => ['group' => 'Pesanan', 'label' => 'Menanyakan nama', 'hint' => 'Untuk pelanggan baru yang belum diketahui namanya.',
             'default' => 'Pesanannya atas nama siapa kak?'],
-        'still_waiting' => ['group' => 'Pesanan', 'label' => 'Masih dicek admin', 'hint' => 'Saat lokasi di luar area sedang dicek admin dan pelanggan menulis lagi.',
+        'still_waiting' => ['optional' => true, 'default_on' => true, 'off' => 'Bot diam saat lokasi di luar area sedang dicek admin.', 'group' => 'Pesanan', 'label' => 'Masih dicek admin', 'hint' => 'Saat lokasi di luar area sedang dicek admin dan pelanggan menulis lagi.',
             'default' => 'Masih dicek admin ya kak, sebentar 🙏'],
-        'voice_note' => ['group' => 'Pesanan', 'label' => 'Pesan suara', 'hint' => 'Saat pelanggan mengirim pesan suara.',
+        'voice_note' => ['optional' => true, 'default_on' => true, 'off' => 'Pesan suara tidak dibalas bot: menunggu admin (dengan pengingat).', 'group' => 'Pesanan', 'label' => 'Pesan suara', 'hint' => 'Saat pelanggan mengirim pesan suara.',
             'default' => 'Maaf kak, kami belum bisa membaca pesan suara 🙏 Boleh diketik ya.'],
-        'reminder' => ['group' => 'Pesanan', 'label' => 'Pengingat', 'hint' => 'Bila pelanggan lama tidak membalas saat pesanan belum selesai.',
+        'reminder' => ['optional' => true, 'default_on' => true, 'off' => 'Bot tidak mengingatkan pelanggan yang lama tidak membalas.', 'group' => 'Pesanan', 'label' => 'Pengingat', 'hint' => 'Bila pelanggan lama tidak membalas saat pesanan belum selesai.',
             'default' => 'Kak, pesanannya mau dilanjut? 😊'],
-        'cancelled' => ['group' => 'Pesanan', 'label' => 'Pesanan dibatalkan', 'hint' => 'Saat pelanggan membatalkan pesanan.',
+        'cancelled' => ['optional' => true, 'default_on' => true, 'off' => 'Pesanan tetap dibatalkan, tanpa pesan ke pelanggan.', 'group' => 'Pesanan', 'label' => 'Pesanan dibatalkan', 'hint' => 'Saat pelanggan membatalkan pesanan.',
             'default' => 'Baik kak, pesanannya dibatalkan ya. Kalau mau pesan lagi tinggal chat 😊'],
-        'handover' => ['group' => 'Pesanan', 'label' => 'Diteruskan ke admin', 'hint' => 'Saat pelanggan minta dibantu admin.',
+        'handover' => ['optional' => true, 'default_on' => true, 'off' => 'Chat tetap diteruskan ke admin, tanpa pesan ke pelanggan.', 'group' => 'Pesanan', 'label' => 'Diteruskan ke admin', 'hint' => 'Saat pelanggan minta dibantu admin.',
             'default' => 'Baik kak, admin kami yang lanjut bantu ya 🙏'],
 
         'ask_location' => ['group' => 'Alamat', 'label' => 'Menanyakan alamat', 'hint' => 'Dengan tombol kirim lokasi, setelah total harga.',
@@ -77,7 +77,7 @@ final class ChatbotTexts
             'default' => "Lokasinya di sini ya kak?\n📍 {alamat}", 'vars' => ['alamat' => 'alamat lokasi'], 'required' => ['alamat']],
         'confirm_pin' => ['group' => 'Alamat', 'label' => 'Konfirmasi titik peta', 'hint' => 'Di bawah titik peta dari alamat yang diketik.',
             'default' => 'Titik di peta di atas sudah sesuai kak?'],
-        'ask_address_detail' => ['group' => 'Alamat', 'label' => 'Detail alamat', 'hint' => 'Setelah lokasi dikirim, sekali saja.',
+        'ask_address_detail' => ['optional' => true, 'default_on' => true, 'off' => 'Bot tidak menanyakan detail alamat setelah lokasi dikirim.', 'group' => 'Alamat', 'label' => 'Detail alamat', 'hint' => 'Setelah lokasi dikirim, sekali saja.',
             'default' => 'Boleh ditambah detail alamatnya kak? (blok/no. rumah, patokan, mis. rumah pojok warna hijau)'],
         'out_of_area' => ['group' => 'Alamat', 'label' => 'Di luar area antar', 'hint' => 'Saat lokasi melebihi radius pengantaran.',
             'default' => 'Lokasi kak sekitar {km} km dari toko kami, di luar area antar biasa. Admin akan konfirmasi dulu ya kak 🙏',
@@ -92,7 +92,7 @@ final class ChatbotTexts
             'vars' => ['total' => 'total bayar', 'rekening' => 'rekening Anda (dari pengaturan)'], 'required' => ['total', 'rekening']],
         'ask_proof' => ['group' => 'Pembayaran', 'label' => 'Menunggu bukti transfer', 'hint' => 'Saat pelanggan menulis sebelum mengirim bukti transfer.',
             'default' => 'Ditunggu foto bukti transfernya ya kak 🙏'],
-        'proof_received' => ['group' => 'Pembayaran', 'label' => 'Bukti transfer diterima', 'hint' => 'Setelah foto bukti transfer masuk.',
+        'proof_received' => ['optional' => true, 'default_on' => true, 'off' => 'Bukti transfer diterima tanpa pesan ke pelanggan (admin tetap diberi tahu).', 'group' => 'Pembayaran', 'label' => 'Bukti transfer diterima', 'hint' => 'Setelah foto bukti transfer masuk.',
             'default' => 'Bukti transfer sudah kami terima, admin cek dulu ya kak 🙏'],
         'payment_link' => ['group' => 'Pembayaran', 'label' => 'Link pembayaran', 'hint' => 'Untuk pembayaran QRIS / e-wallet.',
             'default' => "Silakan bayar *{total}* lewat link berikut (QRIS / e-wallet):\n{link}\n\nPesanan langsung kami proses setelah pembayaran masuk ya kak 🙏",
@@ -104,14 +104,27 @@ final class ChatbotTexts
 
         'change_received' => ['group' => 'Setelah pesanan', 'label' => 'Permintaan perubahan', 'hint' => 'Saat pelanggan minta mengubah pesanan yang sudah dibuat.',
             'default' => IntakeReplies::DEFAULT_CHANGE_REPLY, 'legacy' => 'intake_change_reply'],
-        'still_processing' => ['group' => 'Setelah pesanan', 'label' => 'Pesanan masih diproses', 'hint' => '"Sudah sampai mana?" sebelum driver berangkat.',
+        'still_processing' => ['optional' => true, 'default_on' => true, 'off' => '"Sudah sampai mana?" sebelum driver berangkat tidak dibalas bot: menunggu admin.', 'group' => 'Setelah pesanan', 'label' => 'Pesanan masih diproses', 'hint' => '"Sudah sampai mana?" sebelum driver berangkat.',
             'default' => 'Pesanannya masih diproses ya kak, nanti kami kabari saat driver sudah berangkat 😊'],
-        'on_the_way' => ['group' => 'Setelah pesanan', 'label' => 'Sedang diantar', 'hint' => '"Sudah sampai mana?" saat diantar (bila link pelacakan tidak dikirim).',
+        'on_the_way' => ['optional' => true, 'default_on' => true, 'off' => 'Bila link pelacakan tidak dikirim, pertanyaan menunggu admin.', 'group' => 'Setelah pesanan', 'label' => 'Sedang diantar', 'hint' => '"Sudah sampai mana?" saat diantar (bila link pelacakan tidak dikirim).',
             'default' => 'Pesanannya sedang dalam pengantaran ya kak, mohon ditunggu 😊'],
-        'delivered' => ['group' => 'Setelah pesanan', 'label' => 'Sudah diantar', 'hint' => '"Sudah sampai mana?" setelah pesanan sampai.',
+        'delivered' => ['optional' => true, 'default_on' => true, 'off' => '"Sudah sampai mana?" setelah pesanan sampai tidak dibalas bot: menunggu admin.', 'group' => 'Setelah pesanan', 'label' => 'Sudah diantar', 'hint' => '"Sudah sampai mana?" setelah pesanan sampai.',
             'default' => 'Pesanan {no_pesanan} sudah diantar{pukul} ya kak. Terima kasih 🙏',
             'vars' => ['no_pesanan' => 'nomor pesanan', 'pukul' => '" pukul 10:15" bila jamnya diketahui']],
     ];
+
+    /**
+     * Whether the bot sends this text: an optional text switched off (approved by Hontal) is not
+     * sent, and its step is skipped or left for the admin; every other text is always on.
+     */
+    public static function enabled(int $merchantId, string $key): bool
+    {
+        $def = self::KEYS[$key] ?? null;
+        if (!$def || empty($def['optional'])) {
+            return true;
+        }
+        return self::live($merchantId)['switches'][$key] ?? (bool) ($def['default_on'] ?? true);
+    }
 
     /** The template the bot uses for a standard text: approved, else the older setting, else the default */
     public static function template(int $merchantId, string $key, ?TenantWaSetting $settings = null): string
@@ -137,9 +150,12 @@ final class ChatbotTexts
     public static function live(int $merchantId): array
     {
         return Cache::remember(self::cacheKey($merchantId), 600, function () use ($merchantId) {
-            $rows = ChatbotReply::withoutGlobalScopes()->where('merchant_id', $merchantId)->where('is_live', true)->orderBy('id')->get();
+            $all = ChatbotReply::withoutGlobalScopes()->where('merchant_id', $merchantId)->orderBy('id')->get();
+            $rows = $all->where('is_live', true);
             return [
                 'standard' => $rows->where('kind', ChatbotReply::STANDARD)->mapWithKeys(fn (ChatbotReply $r) => [$r->text_key => (string) $r->reply])->all(),
+                'switches' => $all->where('kind', ChatbotReply::STANDARD)->whereNotNull('enabled')
+                    ->mapWithKeys(fn (ChatbotReply $r) => [$r->text_key => (bool) $r->enabled])->all(),
                 'questions' => $rows->where('kind', ChatbotReply::QUESTION)->map(fn (ChatbotReply $r) => [
                     'id' => $r->id, 'title' => $r->title, 'phrases' => array_values($r->phrases ?? []), 'reply' => (string) $r->reply,
                 ])->values()->all(),

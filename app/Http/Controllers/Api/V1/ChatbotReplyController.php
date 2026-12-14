@@ -28,6 +28,15 @@ class ChatbotReplyController extends Controller
         return $this->overview($merchantId);
     }
 
+    /** Switch an optional text on or off (waits for Hontal) */
+    public function switchText(Request $request, string $key): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        $data = $request->validate(['enabled' => 'required|boolean']);
+        $this->service->switchText($merchantId, $key, (bool) $data['enabled'], $request->user());
+        return $this->overview($merchantId);
+    }
+
     public function storeQuestion(Request $request): JsonResponse
     {
         $merchantId = $this->merchantId($request);

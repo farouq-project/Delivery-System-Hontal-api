@@ -1852,7 +1852,8 @@ class WhatsAppIntakeTest extends TestCase
 
     public function test_a_first_time_customer_gets_the_order_form_and_one_reply_fills_the_order(): void
     {
-        [, $owner] = $this->shop(['intake_order_form' => true]);
+        [$merchant, $owner] = $this->shop();
+        $this->textSwitch($merchant, 'order_form', true);
         $this->geocodes['Jl. Mawar No. 12, depan masjid'] = ['formatted_address' => 'Jl. Mawar No.12, Ujungberung, Bandung', 'place_id' => 'm12',
             'geometry' => ['location' => ['lat' => -6.913, 'lng' => 107.697], 'location_type' => 'ROOFTOP'], 'types' => ['street_address']];
         $this->say('halo kak mau pesan');
@@ -1883,7 +1884,8 @@ class WhatsAppIntakeTest extends TestCase
 
     public function test_the_order_form_is_only_for_new_customers_who_want_to_order_and_only_when_switched_on(): void
     {
-        [$merchant, $owner] = $this->shop(['intake_order_form' => true, 'intake_auto_start_minutes' => 5]);
+        [$merchant, $owner] = $this->shop(['intake_auto_start_minutes' => 5]);
+        $this->textSwitch($merchant, 'order_form', true);
         Customer::create(['ulid' => (string) Str::ulid(), 'merchant_id' => $merchant->id, 'customer_name' => 'Bu Sari', 'phone' => '081200001234',
             'default_address' => 'Jl. Mawar 3', 'default_latitude' => -6.912, 'default_longitude' => 107.695]);
         $this->say('halo kak mau pesan');
@@ -1993,5 +1995,67 @@ class WhatsAppIntakeTest extends TestCase
         $this->say('Sore kak');
         $this->later(6);
         $this->assertSame('auto', $this->intake()->started_by);
+    }
+
+    // ── Standard texts switched on or off per merchant (owner asks, Hontal approves) ──
+
+    /** A text switched on or off as if Hontal had approved it */
+    private function textSwitch(Merchant $merchant, string $key, bool $on): void
+    {
+        \App\Models\ChatbotReply::withoutGlobalScopes()->updateOrCreate(
+            ['merchant_id' => $merchant->id, 'kind' => 'standard', 'text_key' => $key], ['enabled' => $on]);
+        \App\Services\Intake\ChatbotTexts::forget($merchant->id);
+    }
+
+    public function test_an_owner_switches_texts_off_and_on_with_hontals_approval(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $admin = $this->chatbotPage($merchant);
+        $this->actingAs($owner)->putJson('/api/v1/chatbot/texts/ask_location/switch', ['enabled' => false])->assertStatus(422); // needed for the order
+        $this->actingAs($owner)->putJson('/api/v1/chatbot/texts/reminder/switch', ['enabled' => false])->assertOk()->assertJsonPath('data.pending', 1);
+        $this->actingAs($owner)->putJson('/api/v1/chatbot/texts/reminder', ['text' => 'Kak, lanjut?'])->assertStatus(422); // one change at a time
+        $text = collect($this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.texts'))->firstWhere('key', 'reminder');
+        $this->assertSame([true, true, 'disable'], [$text['optional'], $text['enabled'], $text['pending']['action']]); // still on until approved
+        $form = collect($this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.texts'))->firstWhere('key', 'order_form');
+        $this->assertSame([true, false], [$form['optional'], $form['enabled']]); // the order form is off unless switched on
+
+        $change = $this->actingAs($admin)->getJson('/api/v1/admin/chatbot/pending')->json('data.0');
+        $this->assertStringStartsWith('Dimatikan', $change['proposed']['reply']);
+        $this->approveAll($admin);
+
+        // No "mau dilanjut?" any more
+        $this->say('pesan galon');
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 1]));
+        $this->startOrder($owner);
+        $this->later(70);
+        $this->assertSame(0, substr_count(implode("\n", $this->bot()), 'mau dilanjut'));
+
+        // Switching back on goes the same way
+        $this->actingAs($owner)->putJson('/api/v1/chatbot/texts/reminder/switch', ['enabled' => true])->assertOk()->assertJsonPath('data.pending', 1);
+        $this->actingAs($owner)->putJson('/api/v1/chatbot/texts/reminder/switch', ['enabled' => false])->assertOk()->assertJsonPath('data.pending', 0); // withdrawn
+    }
+
+    public function test_switched_off_texts_are_not_sent_and_their_messages_wait_for_the_admin(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        foreach (['hello', 'voice_note', 'handover'] as $key) {
+            $this->textSwitch($merchant, $key, false);
+        }
+        $this->say('galon 2 ya kak');
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 2]));
+        $this->startOrder($owner);
+        $this->assertStringStartsNotWith('Halo kak', $this->lastBot()); // no opener in front of the first answer
+        $this->assertStringContainsString('Mau dikirim ke alamat mana', $this->lastBot());
+        $sent = count($this->bot());
+
+        $this->incoming(['type' => 'audio', 'audio' => ['id' => 'media-1', 'mime_type' => 'audio/ogg']]);
+        $this->assertCount($sent, $this->bot()); // no "belum bisa membaca pesan suara"
+        $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason);
+
+        $this->ai->will(['intent' => 'other', 'wants_human' => true]);
+        $this->say('mau sama admin aja');
+        $this->assertSame(['handed_over', 'customer_asked'], [$this->intake()->status, $this->intake()->handover_reason]);
+        $this->assertCount($sent, $this->bot()); // handed over without "admin kami yang lanjut bantu"
+        $this->assertCount(1, $this->alerts('intake_handover'));
     }
 }

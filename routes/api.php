@@ -319,6 +319,7 @@ Route::prefix('v1')->group(function () {
     Route::middleware(['auth:sanctum', 'role:merchant_owner'])->prefix('chatbot')->group(function () {
         Route::get('/',                    [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'index']);
         Route::put('texts/{key}',          [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'saveText'])->where('key', '[a-z_]+');
+        Route::put('texts/{key}/switch',   [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'switchText'])->where('key', '[a-z_]+');
         Route::post('questions',           [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'storeQuestion']);
         Route::put('questions/{id}',       [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'updateQuestion'])->whereNumber('id');
         Route::delete('questions/{id}',    [\App\Http\Controllers\Api\V1\ChatbotReplyController::class, 'destroyQuestion'])->whereNumber('id');

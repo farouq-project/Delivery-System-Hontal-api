@@ -43,6 +43,8 @@ class ChatbotReplyService
             $legacy = isset($def['legacy']) && trim((string) $settings->{$def['legacy']}) !== '';
             $texts[] = [
                 'key' => $key, 'group' => $def['group'], 'label' => $def['label'], 'hint' => $def['hint'],
+                'optional' => !empty($def['optional']), 'enabled' => ChatbotTexts::enabled($merchantId, $key),
+                'default_on' => (bool) ($def['default_on'] ?? true), 'off' => $def['off'] ?? null,
                 'vars' => ChatbotTexts::vars($key), 'required' => $def['required'] ?? [],
                 'default' => $def['default'],
                 'current' => ChatbotTexts::template($merchantId, $key, $settings),
@@ -78,6 +80,9 @@ class ChatbotReplyService
             throw ValidationException::withMessages(['text' => 'Teks terlalu panjang (paling banyak 1.000 huruf).']);
         }
         $row = ChatbotReply::withoutGlobalScopes()->firstOrNew(['merchant_id' => $merchantId, 'kind' => ChatbotReply::STANDARD, 'text_key' => $key]);
+        if (in_array($row->pending_action, ['enable', 'disable'], true)) {
+            throw ValidationException::withMessages(['text' => 'Permintaan menyalakan/mematikan teks ini masih menunggu Hontal: batalkan dulu atau tunggu disetujui.']);
+        }
         $current = ChatbotTexts::template($merchantId, $key, TenantWaSetting::forMerchant($merchantId));
         $default = ChatbotTexts::KEYS[$key]['default'];
         if (($text === '' && $current === $default) || $text === $current) {
@@ -86,6 +91,28 @@ class ChatbotReplyService
         }
         $row->fill(['pending_action' => $text === '' ? 'reset' : 'save', 'pending_reply' => $text === '' ? null : $text,
                     'submitted_by' => $user->id, 'submitted_at' => now()])->save();
+        return $row;
+    }
+
+    /**
+     * The owner switches an optional text on or off. Waits for Hontal; the bot keeps doing what
+     * it does now until then. Switching back to the current state withdraws the request.
+     *
+     * @throws ValidationException
+     */
+    public function switchText(int $merchantId, string $key, bool $on, User $user): ChatbotReply
+    {
+        if (empty(ChatbotTexts::KEYS[$key]['optional'])) {
+            throw ValidationException::withMessages(['enabled' => 'Teks ini dibutuhkan untuk pesanan, jadi tidak bisa dimatikan.']);
+        }
+        $row = ChatbotReply::withoutGlobalScopes()->firstOrNew(['merchant_id' => $merchantId, 'kind' => ChatbotReply::STANDARD, 'text_key' => $key]);
+        if (in_array($row->pending_action, ['save', 'reset'], true)) {
+            throw ValidationException::withMessages(['enabled' => 'Perubahan kata-kata teks ini masih menunggu Hontal: batalkan dulu atau tunggu disetujui.']);
+        }
+        if (ChatbotTexts::enabled($merchantId, $key) === $on) {
+            return $row->exists ? $this->clearPending($row) : $row;
+        }
+        $row->fill(['pending_action' => $on ? 'enable' : 'disable', 'pending_reply' => null, 'submitted_by' => $user->id, 'submitted_at' => now()])->save();
         return $row;
     }
 
@@ -193,12 +220,16 @@ class ChatbotReplyService
                 'id' => $r->id, 'merchant_id' => $r->merchant_id, 'merchant' => $r->merchant?->company_name,
                 'kind' => $r->kind, 'action' => $r->pending_action, 'key' => $r->text_key, 'label' => $def['label'] ?? $r->pending_title ?? $r->title,
                 'submitted_at' => $r->submitted_at?->toIso8601String(), 'submitted_by' => $r->submitter?->name,
-                'current' => $r->kind === ChatbotReply::STANDARD
+                'current' => in_array($r->pending_action, ['enable', 'disable'], true)
+                    ? ['reply' => (ChatbotTexts::enabled($r->merchant_id, (string) $r->text_key) ? 'Menyala' : 'Mati') . ' — "' . ChatbotTexts::template($r->merchant_id, (string) $r->text_key, $settings[$r->merchant_id]) . '"']
+                    : ($r->kind === ChatbotReply::STANDARD
                     ? ['reply' => ChatbotTexts::template($r->merchant_id, (string) $r->text_key, $settings[$r->merchant_id])]
-                    : ($r->is_live ? ['title' => $r->title, 'phrases' => $r->phrases, 'reply' => $r->reply] : null),
+                    : ($r->is_live ? ['title' => $r->title, 'phrases' => $r->phrases, 'reply' => $r->reply] : null)),
                 'proposed' => match ($r->pending_action) {
                     'reset' => ['reply' => $def['default'] ?? null],
                     'delete' => null,
+                    'enable' => ['reply' => 'Dinyalakan: chatbot mengirim teks ini.'],
+                    'disable' => ['reply' => 'Dimatikan: ' . ($def['off'] ?? 'teks ini tidak dikirim.')],
                     default => $r->kind === ChatbotReply::STANDARD ? ['reply' => $r->pending_reply]
                         : ['title' => $r->pending_title, 'phrases' => $r->pending_phrases, 'reply' => $r->pending_reply],
                 },
@@ -221,7 +252,7 @@ class ChatbotReplyService
         foreach ($rows->groupBy('merchant_id') as $merchantId => $group) {
             $list = $group->map(fn (ChatbotReply $r) => '"' . $names[$r->id] . '"')->implode(', ');
             $this->tell((int) $merchantId, $group->count() === 1 ? 'Perubahan teks chatbot disetujui' : "{$group->count()} perubahan teks chatbot disetujui",
-                Str::limit($list, 400) . ' sudah dipakai chatbot.');
+                Str::limit($list, 400) . ' sudah berlaku di chatbot.');
         }
         return $rows->count();
     }
@@ -235,7 +266,7 @@ class ChatbotReplyService
             if (!$row->pending_action) {
                 throw ValidationException::withMessages(['id' => 'Tidak ada perubahan yang menunggu persetujuan.']);
             }
-            $legacy = $row->text_key ? ChatbotTexts::KEYS[$row->text_key]['legacy'] ?? null : null;
+            $legacy = $row->text_key && in_array($row->pending_action, ['save', 'reset'], true) ? ChatbotTexts::KEYS[$row->text_key]['legacy'] ?? null : null;
             if ($legacy) {
                 TenantWaSetting::forMerchant($merchantId)->update([$legacy => null]); // the older setting is replaced (or reset) for good
             }
@@ -244,6 +275,8 @@ class ChatbotReplyService
                 return;
             }
             $live = match (true) {
+                $row->pending_action === 'enable' => ['enabled' => true],
+                $row->pending_action === 'disable' => ['enabled' => false],
                 $row->pending_action === 'reset' => ['is_live' => false, 'reply' => null],
                 $row->kind === ChatbotReply::STANDARD => ['is_live' => true, 'reply' => $row->pending_reply],
                 default => ['is_live' => true, 'title' => $row->pending_title, 'phrases' => $row->pending_phrases, 'reply' => $row->pending_reply],
@@ -252,7 +285,7 @@ class ChatbotReplyService
         });
         ChatbotTexts::forget($merchantId);
         if ($tell) {
-            $this->tell($merchantId, 'Perubahan teks chatbot disetujui', '"' . $this->name($row) . '" sudah dipakai chatbot.');
+            $this->tell($merchantId, 'Perubahan teks chatbot disetujui', '"' . $this->name($row) . '" sudah berlaku di chatbot.');
         }
     }
 

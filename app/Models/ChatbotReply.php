@@ -22,13 +22,14 @@ class ChatbotReply extends Model
     }
 
     protected $fillable = [
-        'merchant_id', 'kind', 'text_key', 'is_live', 'title', 'phrases', 'reply',
+        'merchant_id', 'kind', 'text_key', 'is_live', 'title', 'phrases', 'reply', 'enabled',
         'pending_action', 'pending_title', 'pending_phrases', 'pending_reply', 'submitted_by', 'submitted_at',
         'last_decision', 'review_note', 'reviewed_by', 'reviewed_at',
     ];
 
     protected $casts = [
         'is_live'         => 'boolean',
+        'enabled'         => 'boolean',
         'phrases'         => 'array',
         'pending_phrases' => 'array',
         'submitted_at'    => 'datetime',
