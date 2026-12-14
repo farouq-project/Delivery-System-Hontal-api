@@ -63,7 +63,7 @@ class WaAccount extends Model
 
     public function signingSecret(): ?string
     {
-        return $this->app_secret ?: (config('whatsapp.app_secret') ?: null);
+        return $this->app_secret ?: \App\Services\WhatsApp\MetaPlatform::appSecret();
     }
 
     public function merchant()

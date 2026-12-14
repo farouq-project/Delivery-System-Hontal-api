@@ -11,12 +11,16 @@ use App\Models\TenantWaSetting;
 use App\Models\WaAccount;
 use App\Models\WaConversation;
 use App\Models\WaMessage;
+use App\Models\WaOnboarding;
 use App\Models\WaTemplate;
 use App\Models\AdminAlert;
 use App\Services\Alerts\AdminAlerts;
 use App\Services\WhatsApp\UnansweredWatcher;
 use App\Services\Alerts\WebPush;
+use App\Services\WhatsApp\ConnectionCheck;
 use App\Services\WhatsApp\FailureReasons;
+use App\Services\WhatsApp\HontalTemplates;
+use App\Services\WhatsApp\MetaPlatform;
 use App\Services\WhatsApp\PhoneNumber;
 use App\Services\WhatsApp\TemplateMessage;
 use App\Services\WhatsApp\WhatsAppApiException;
@@ -316,42 +320,41 @@ class WhatsAppSettingsController extends Controller
         abort_unless($account, 422, 'Connect a WhatsApp number first.');
 
         try {
-            $remote = $this->client->templates($account);
+            $synced = app(HontalTemplates::class)->pull($account);
         } catch (WhatsAppApiException $e) {
             return response()->json(['message' => $e->getMessage()], 422);
         }
-
-        foreach ($remote as $t) {
-            if (empty($t['name']) || empty($t['language'])) {
-                continue;
-            }
-            $body = collect($t['components'] ?? [])->firstWhere('type', 'BODY')['text'] ?? null;
-            $template = WaTemplate::updateOrCreate(
-                ['merchant_id' => $merchantId, 'name' => $t['name'], 'language' => $t['language']],
-                ['wa_account_id' => $account->id, 'category' => $t['category'] ?? null, 'body_text' => $body,
-                 'meta_template_id' => $t['id'] ?? null, 'meta_status' => $t['status'] ?? null],
-            );
-            $this->applyPreset($template, $merchantId);
-        }
-        return response()->json(['data' => WaTemplate::where('merchant_id', $merchantId)->orderBy('event')->orderBy('name')->get(), 'synced' => count($remote)]);
+        return response()->json(['data' => WaTemplate::where('merchant_id', $merchantId)->orderBy('event')->orderBy('name')->get(), 'synced' => $synced]);
     }
 
-    /**
-     * Hontal's standard templates get their event and {{n}} values, but only when the template
-     * is not mapped yet, nothing else is mapped to that event, and its {{n}} count matches.
-     */
-    private function applyPreset(WaTemplate $template, int $merchantId): void
+    /** Submits Hontal's six standard Utility templates to the merchant's WhatsApp Business Account, with sample values */
+    public function copyStandardTemplates(Request $request): JsonResponse
     {
-        [$event, $parameters] = WaTemplate::PRESETS[$template->name] ?? [null, null];
-        if (!$event || $template->event || $template->parameters) {
-            return;
-        }
-        preg_match_all('/\{\{(\d+)\}\}/', (string) $template->body_text, $m);
-        $slots = $m[1] ? max(array_map('intval', $m[1])) : 0;
-        $taken = WaTemplate::where('merchant_id', $merchantId)->where('event', $event)->whereKeyNot($template->id)->exists();
-        if ($slots === count($parameters) && !$taken) {
-            $template->update(['event' => $event, 'parameters' => $parameters]);
-        }
+        $merchantId = $this->merchantId($request);
+        $account = WaAccount::activeFor($merchantId);
+        abort_unless($account, 422, 'Connect a WhatsApp number first.');
+        abort_unless($account->waba_id, 422, 'Add the WhatsApp Business Account ID first.');
+
+        $results = app(HontalTemplates::class)->copyStandard($account);
+        return response()->json([
+            'data' => WaTemplate::where('merchant_id', $merchantId)->orderBy('event')->orderBy('name')->get(),
+            'results' => $results,
+        ]);
+    }
+
+    /** Submits a template saved in Hontal (not yet at Meta) for review, with sample values for its variables */
+    public function submitTemplate(Request $request, WaTemplate $template): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        abort_unless((int) $template->merchant_id === $merchantId, 404);
+        abort_if($template->meta_template_id, 422, 'This template is already at Meta. Use “Sync from Meta” to refresh its status.');
+        abort_unless($template->body_text, 422, 'Add the template text first.');
+        $account = WaAccount::activeFor($merchantId);
+        abort_unless($account, 422, 'Connect a WhatsApp number first.');
+
+        $result = app(HontalTemplates::class)->submitOwn($account, $template, $this->sampleVariables($request));
+        $status = $result['result'] === 'failed' ? 422 : 200;
+        return response()->json(['data' => $template->fresh(), 'result' => $result, 'message' => $result['error']], $status);
     }
 
     // ── Customer questions the auto-reply could not answer ─────────────────────────────
@@ -456,57 +459,10 @@ class WhatsAppSettingsController extends Controller
         return WaAccount::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->latest('id')->first();
     }
 
-    /**
-     * "Save and check": the number and token work; whether the number is also used in the
-     * WhatsApp Business app (coexistence); and whether an app is subscribed to the WhatsApp
-     * Business Account's webhooks, subscribing the token's app when none is (without it no
-     * inbound message or status reaches us).
-     */
+    /** "Save and check" — see ConnectionCheck */
     private function checkConnection(WaAccount $account): void
     {
-        try {
-            $info = $this->client->phoneNumber($account);
-            $account->update([
-                'display_phone_number' => $info['display_phone_number'] ?? $account->display_phone_number,
-                'verified_name' => $info['verified_name'] ?? $account->verified_name,
-                'status' => 'active', 'last_error' => null, 'connected_at' => $account->connected_at ?? now(),
-            ]);
-        } catch (WhatsAppApiException $e) {
-            $account->update(['status' => 'error', 'last_error' => $e->getMessage(), 'checked_at' => now()]);
-            return;
-        }
-
-        try {
-            $details = $this->client->phoneNumberDetails($account);
-            $account->update([
-                'is_on_biz_app' => isset($details['is_on_biz_app']) ? (bool) $details['is_on_biz_app'] : null,
-                'platform_type' => $details['platform_type'] ?? null,
-                'number_status' => $details['status'] ?? null,
-            ]);
-        } catch (WhatsAppApiException) {
-            // optional details; the connection itself is fine
-        }
-
-        $subscription = ['webhook_subscribed' => null, 'subscribed_apps' => null, 'subscription_error' => null];
-        if (!$account->waba_id) {
-            $subscription['subscription_error'] = 'Add the WhatsApp Business Account ID to check the webhook subscription.';
-        } else {
-            try {
-                $apps = $this->client->subscribedApps($account);
-                if (!$apps) {
-                    $this->client->subscribeApp($account);
-                    $apps = $this->client->subscribedApps($account);
-                }
-                $subscription = [
-                    'webhook_subscribed' => count($apps) > 0,
-                    'subscribed_apps' => collect($apps)->map(fn ($a) => $a['whatsapp_business_api_data']['name'] ?? $a['whatsapp_business_api_data']['id'] ?? 'app')->values()->all(),
-                    'subscription_error' => null,
-                ];
-            } catch (WhatsAppApiException $e) {
-                $subscription['subscription_error'] = $e->getMessage();
-            }
-        }
-        $account->update($subscription + ['checked_at' => now()]);
+        app(ConnectionCheck::class)->run($account);
     }
 
     private function overview(int $merchantId): array
@@ -566,6 +522,7 @@ class WhatsAppSettingsController extends Controller
                 'webhook_subscribed' => $account->webhook_subscribed, 'subscribed_apps' => $account->subscribed_apps,
                 'subscription_error' => $account->subscription_error, 'checked_at' => $account->checked_at,
             ] : null,
+            'signup' => $this->signup($merchantId),
             'webhook' => [
                 'url'                     => rtrim(config('app.url'), '/') . '/api/webhooks/whatsapp',
                 'verify_token'            => $account?->webhook_verify_token,
@@ -579,6 +536,21 @@ class WhatsAppSettingsController extends Controller
                 'code' => $code, 'label' => FailureReasons::LABELS[$code], 'default' => $text,
             ])->values(),
             'tracking_base_url' => config('whatsapp.tracking_base_url'),
+        ];
+    }
+
+    /** "Hubungkan WhatsApp" (Embedded Signup): what the button needs, and an account waiting for Hontal to attach it */
+    private function signup(int $merchantId): array
+    {
+        $pending = WaOnboarding::where('requested_for_merchant_id', $merchantId)->where('status', 'detected')->latest('id')->first();
+        return [
+            'ready' => MetaPlatform::signupReady(), 'open_to_merchants' => MetaPlatform::openToMerchants(),
+            'app_id' => MetaPlatform::appId(), 'config_id' => MetaPlatform::configId(), 'version' => MetaPlatform::version(),
+            'graph_version' => config('whatsapp.graph_version'),
+            'pending' => $pending ? [
+                'display_phone_number' => $pending->display_phone_number, 'verified_name' => $pending->verified_name,
+                'is_on_biz_app' => $pending->is_on_biz_app, 'onboarded_at' => $pending->onboarded_at,
+            ] : null,
         ];
     }
 

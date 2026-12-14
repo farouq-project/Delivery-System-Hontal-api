@@ -342,7 +342,13 @@ Route::prefix('v1')->group(function () {
         Route::delete('templates/{template}', [WhatsAppSettingsController::class, 'destroyTemplate']);
         Route::get('attention',             [WhatsAppSettingsController::class, 'attention']);
         Route::post('conversations/{conversation}/resolve', [WhatsAppSettingsController::class, 'resolveAttention']);
+        Route::post('templates/copy-standard', [WhatsAppSettingsController::class, 'copyStandardTemplates']);
+        Route::post('templates/{template}/submit', [WhatsAppSettingsController::class, 'submitTemplate']);
     });
+
+    // ─── WHATSAPP EMBEDDED SIGNUP ("Hubungkan WhatsApp": merchant owners and Hontal admins) ───
+    Route::middleware(['auth:sanctum', 'role:super_admin,merchant_owner', 'throttle:10,1'])
+        ->post('whatsapp/embedded-signup', [\App\Http\Controllers\Api\V1\WhatsAppSignupController::class, 'complete']);
 
     // ─── CHAT ORDERS (order via WhatsApp chat; marking a transfer paid is owner/admin only) ───
     Route::middleware(['auth:sanctum', 'role:super_admin,developer,merchant_owner,dispatcher,merchant_ops'])->prefix('whatsapp')->group(function () {
@@ -369,6 +375,20 @@ Route::prefix('v1')->group(function () {
 
     // ─── SUPER ADMIN PLATFORM ROUTES (Phase 5.2 / 5.2A / 5.3) ──────────────
     Route::middleware(['auth:sanctum', 'role:super_admin'])->prefix('admin')->group(function () {
+
+        // WhatsApp Embedded Signup: accounts clients shared, attaching them to merchants, Hontal's Meta app
+        Route::prefix('whatsapp')->group(function () {
+            $c = \App\Http\Controllers\Api\V1\Admin\WhatsAppOnboardingController::class;
+            Route::get('onboarding',                           [$c, 'index']);
+            Route::put('onboarding/meta',                      [$c, 'saveCredentials']);
+            Route::post('onboarding/discover',                 [$c, 'discover']);
+            Route::post('onboarding/{onboarding}/refresh',     [$c, 'refresh'])->whereNumber('onboarding');
+            Route::post('onboarding/{onboarding}/attach',      [$c, 'attach'])->whereNumber('onboarding');
+            Route::post('onboarding/{onboarding}/sync',        [$c, 'sync'])->whereNumber('onboarding');
+            Route::post('onboarding/{onboarding}/templates',   [$c, 'copyTemplates'])->whereNumber('onboarding');
+            Route::get('onboarding/{onboarding}/templates',    [$c, 'templates'])->whereNumber('onboarding');
+            Route::post('onboarding/{onboarding}/ignore',      [$c, 'ignore'])->whereNumber('onboarding');
+        });
 
         // The owners' chatbot texts: which merchants see the page, and approving their changes
         Route::prefix('chatbot')->group(function () {

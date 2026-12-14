@@ -145,6 +145,42 @@ class WhatsAppClient
         return (bool) ($this->call(fn (PendingRequest $http) => $http->post($this->url($account->waba_id . '/subscribed_apps')), $account)['success'] ?? false);
     }
 
+    /**
+     * Registers the number for Cloud API with a 6-digit two-step verification PIN. Not for a
+     * number that is also in the WhatsApp Business app (coexistence): that one is registered already.
+     */
+    public function register(WaAccount $account, string $pin): bool
+    {
+        return (bool) ($this->call(fn (PendingRequest $http) => $http->post($this->url($account->phone_number_id . '/register'), [
+            'messaging_product' => 'whatsapp', 'pin' => $pin,
+        ]), $account)['success'] ?? false);
+    }
+
+    /**
+     * Coexistence: asks WhatsApp to send the business app's contacts (smb_app_state_sync) or
+     * its chat history (history) as webhooks. Allowed once each, within 24 hours of onboarding.
+     */
+    public function smbAppData(WaAccount $account, string $syncType): ?string
+    {
+        $json = $this->call(fn (PendingRequest $http) => $http->post($this->url($account->phone_number_id . '/smb_app_data'), [
+            'messaging_product' => 'whatsapp', 'sync_type' => $syncType,
+        ]), $account);
+        return isset($json['request_id']) ? (string) $json['request_id'] : null;
+    }
+
+    /**
+     * Submits a template for review. Returns Meta's id, status (PENDING, APPROVED …) and category.
+     *
+     * @throws WhatsAppApiException
+     */
+    public function createTemplate(WaAccount $account, array $template): array
+    {
+        if (!$account->waba_id) {
+            throw new WhatsAppApiException('Add the WhatsApp Business Account ID first.');
+        }
+        return $this->call(fn (PendingRequest $http) => $http->post($this->url($account->waba_id . '/message_templates'), $template), $account);
+    }
+
     /** Message templates of the WhatsApp Business account (first 5 pages of 100) */
     public function templates(WaAccount $account): array
     {
@@ -155,7 +191,7 @@ class WhatsAppClient
         $after = null;
         for ($page = 0; $page < 5; $page++) {
             $json = $this->call(fn (PendingRequest $http) => $http->get($this->url($account->waba_id . '/message_templates'), array_filter([
-                'fields' => 'id,name,language,status,category,components',
+                'fields' => 'id,name,language,status,category,components,rejected_reason',
                 'limit'  => 100,
                 'after'  => $after,
             ])), $account);

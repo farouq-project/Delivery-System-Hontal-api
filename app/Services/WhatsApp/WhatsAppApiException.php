@@ -19,6 +19,7 @@ class WhatsAppApiException extends RuntimeException
         public readonly ?string $errorCode = null,
         public readonly int $httpStatus = 0,
         public readonly bool $retryable = false,
+        public readonly ?int $subcode = null,
     ) {
         parent::__construct($message);
     }
@@ -32,6 +33,8 @@ class WhatsAppApiException extends RuntimeException
 
         $retryable = $status === 429 || $status >= 500 || ($code !== null && in_array($code, self::RETRYABLE_CODES, true));
 
-        return new self($message, $code !== null ? (string) $code : null, $status, $retryable);
+        $subcode = isset($error['error_subcode']) ? (int) $error['error_subcode'] : null;
+
+        return new self($message, $code !== null ? (string) $code : null, $status, $retryable, $subcode);
     }
 }
