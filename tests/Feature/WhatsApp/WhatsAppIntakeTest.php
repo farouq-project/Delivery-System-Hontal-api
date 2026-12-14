@@ -1956,4 +1956,42 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertCount(2, collect($this->actingAs($owner)->getJson('/api/v1/chatbot')->json('data.questions'))->where('is_live', true));
         $this->actingAs($owner)->postJson('/api/v1/admin/chatbot/approve', ['ids' => $ids->all()])->assertForbidden(); // Hontal only
     }
+
+    public function test_stop_following_up_does_not_keep_the_bot_from_starting_a_new_chat_order(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $order = $this->orderPlaced($owner); // still pending
+        $completed = $this->intake();
+        $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$completed->ulid}/close-followup")->assertOk();
+        \App\Models\TenantWaSetting::forMerchant($merchant->id)->update(['intake_auto_start_minutes' => 5]);
+        $sent = count($this->bot());
+
+        $this->travel(1)->minute(); // the next day's greeting, after "Stop following up" (which also marks the chat handled)
+        $this->say('Pagi kak');
+        $this->later(6);
+        $intake = $this->intake();
+        $this->assertSame(['auto', 'collecting'], [$intake->started_by, $intake->status]); // a new chat order
+        $this->assertNotSame($completed->id, $intake->id);
+        $this->assertCount($sent + 1, $this->bot());
+        $this->assertSame('pending', $order->fresh()->status);
+    }
+
+    public function test_a_stop_after_the_order_keeps_the_bot_out_while_the_order_is_under_way(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $order = $this->orderPlaced($owner);
+        $this->appReply('baik kak, saya bantu ya #stop'); // after the order: the bot pauses in this chat
+        $this->assertSame('admin_stop', $this->intake()->followup_pause_reason);
+        \App\Models\TenantWaSetting::forMerchant($merchant->id)->update(['intake_auto_start_minutes' => 5]);
+        $chatOrders = WaIntake::withoutGlobalScope(MerchantScope::class)->count();
+
+        $this->say('Pagi kak');
+        $this->later(6);
+        $this->assertSame($chatOrders, WaIntake::withoutGlobalScope(MerchantScope::class)->count()); // the admin is dealing with it
+
+        $order->update(['status' => 'delivered', 'delivered_at' => now()->subDay()]); // the order is finished
+        $this->say('Sore kak');
+        $this->later(6);
+        $this->assertSame('auto', $this->intake()->started_by);
+    }
 }

@@ -263,7 +263,7 @@ class IntakeEngine
         }
         $settings = TenantWaSetting::forMerchant((int) $conversation->merchant_id);
         if (!$settings->intakes() || !$settings->intake_auto_start_minutes || WaIntake::activeFor($conversation->id)
-            || $this->followUpIntake($conversation->id)?->followupPaused()) {
+            || $this->pausedInChat($conversation->id)) {
             return;
         }
         $chat = WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id);
@@ -273,8 +273,13 @@ class IntakeEngine
             || ($conversation->handled_at && $conversation->handled_at->gte($message->created_at))) {
             return;
         }
-        $texts = (clone $chat)->where('direction', 'inbound')->where('type', 'text')->where('id', '>', $adminLast)
-            ->where('created_at', '>=', now()->subMinutes((int) config('intake.lookback_minutes', 120)))->orderBy('id')->get()
+        // What the customer wrote since the shop last answered them (the admin, the bot or an auto-reply),
+        // never what an earlier chat order already read, nor anything from before "Mark handled"
+        $answered = max((int) (clone $chat)->where('direction', 'outbound')->whereIn('event', ['app_reply', 'reply', 'intake_bot', 'auto_reply'])->max('id'),
+            (int) WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_conversation_id', $conversation->id)->max('last_processed_message_id'));
+        $texts = (clone $chat)->where('direction', 'inbound')->where('type', 'text')->where('id', '>', $answered)
+            ->where('created_at', '>=', now()->subMinutes((int) config('intake.lookback_minutes', 120)))
+            ->when($conversation->handled_at, fn ($q) => $q->where('created_at', '>', $conversation->handled_at))->orderBy('id')->get()
             ->filter(fn (WaMessage $m) => Pleasantries::needsReply('text', (string) $m->body))->values();
         if ($texts->isEmpty() || !$this->aboutOrdering((int) $conversation->merchant_id, trim($texts->pluck('body')->implode("\n")))) {
             return;
@@ -1327,6 +1332,21 @@ class IntakeEngine
         return $intake;
     }
 
+    /**
+     * Whether a pause after an earlier order still keeps the bot from starting a new chat order
+     * here (by itself, or for a product or owner's question): only "#stop" or the automatic pause,
+     * and only while that order is under way (the admin is dealing with it). "Stop following up"
+     * only ends the bot's answers about that order; a finished order holds nothing back.
+     */
+    private function pausedInChat(int $conversationId): bool
+    {
+        $previous = $this->followUpIntake($conversationId);
+        if (!$previous?->followupPaused() || $previous->followup_pause_reason === 'admin_closed') {
+            return false;
+        }
+        return self::followUpMode(DeliveryOrder::withoutGlobalScope(MerchantScope::class)->find($previous->order_id)) === 'active';
+    }
+
     /** The chat's latest chat order that was made (in the last 14 days), when no other is in progress or with the admin */
     private function followUpIntake(int $conversationId): ?WaIntake
     {
@@ -1635,7 +1655,7 @@ class IntakeEngine
         if (!$settings->intakes() || $message->type !== 'text' || WaIntake::activeFor($conversation->id)) {
             return false;
         }
-        if ($this->followUpIntake($conversation->id)?->followupPaused()) {
+        if ($this->pausedInChat($conversation->id)) {
             return false; // the admin paused the bot in this chat
         }
         $questions = ChatbotTexts::questions((int) $conversation->merchant_id);
@@ -1662,8 +1682,7 @@ class IntakeEngine
         if (!$settings->intakes() || $message->type !== 'text' || WaIntake::activeFor($conversation->id)) {
             return false;
         }
-        $previous = $this->followUpIntake($conversation->id);
-        if ($previous?->followupPaused()) {
+        if ($this->pausedInChat($conversation->id)) {
             return false; // the admin paused the bot in this chat
         }
         $catalogue = new IntakeCatalogue((int) $conversation->merchant_id);
