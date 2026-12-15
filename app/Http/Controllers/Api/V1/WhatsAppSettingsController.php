@@ -544,7 +544,9 @@ class WhatsAppSettingsController extends Controller
     {
         $pending = WaOnboarding::where('requested_for_merchant_id', $merchantId)->where('status', 'detected')->latest('id')->first();
         return [
-            'ready' => MetaPlatform::signupReady(), 'open_to_merchants' => MetaPlatform::openToMerchants(),
+            // Open for everyone after App Review, or for one merchant (the review tenant) with the whatsapp_signup flag
+            'ready' => MetaPlatform::signupReady(),
+            'open_to_merchants' => MetaPlatform::openToMerchants() || app(\App\Services\FeatureManager::class)->isEnabled($merchantId, 'whatsapp_signup'),
             'app_id' => MetaPlatform::appId(), 'config_id' => MetaPlatform::configId(), 'version' => MetaPlatform::version(),
             'graph_version' => config('whatsapp.graph_version'),
             'pending' => $pending ? [
