@@ -70,7 +70,7 @@ class WhatsAppUnansweredTest extends TestCase
     private function minutesLater(int $minutes): void
     {
         $this->travel($minutes)->minutes();
-        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
+        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true, '--memory' => 0]); // no memory stop: a long test run passes 128 MB
     }
 
     private function alerts(string $kind = 'unanswered')

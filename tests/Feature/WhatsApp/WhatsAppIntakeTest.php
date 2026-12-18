@@ -284,7 +284,7 @@ class WhatsAppIntakeTest extends TestCase
 
         // An ordinary order: the Stage 1 notification goes out when a driver is assigned
         app(OrderService::class)->transition($order, 'assigned', $owner, ['driver_id' => $this->driverFor($merchant)->id]);
-        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
+        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true, '--memory' => 0]); // no memory stop: a long test run passes 128 MB
         $this->assertTrue(WaMessage::withoutGlobalScope(MerchantScope::class)->where('order_id', $order->id)->where('event', 'assigned')->exists());
     }
 
@@ -825,7 +825,7 @@ class WhatsAppIntakeTest extends TestCase
     private function later(int $minutes): void
     {
         $this->travel($minutes)->minutes();
-        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
+        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true, '--memory' => 0]); // no memory stop: a long test run passes 128 MB
     }
 
     // ── Polish after the live test ──
@@ -1153,7 +1153,7 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertNotNull($this->actingAs($owner)->getJson('/api/v1/whatsapp/chats')->json('data.chats.0.waiting_since'));
 
         app(OrderService::class)->transition($order, 'assigned', $owner, ['driver_id' => $this->driverFor($merchant)->id]);
-        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
+        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true, '--memory' => 0]); // no memory stop: a long test run passes 128 MB
         $this->assertTrue(WaMessage::withoutGlobalScope(MerchantScope::class)->where('event', 'assigned')->where('status', 'sent')->exists());
         $this->assertNull($this->conversation()->fresh()->unanswered_since);
         $this->assertNull($this->actingAs($owner)->getJson('/api/v1/whatsapp/chats')->json('data.chats.0.waiting_since'));
@@ -1162,7 +1162,7 @@ class WhatsAppIntakeTest extends TestCase
         $other = $this->orderFor($merchant, ['customer_phone' => '0812-0000-1234']);
         $this->say('kak bisa minta nota?');
         app(OrderService::class)->transition($other, 'assigned', $owner, ['driver_id' => $this->driverFor($merchant)->id]);
-        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
+        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true, '--memory' => 0]); // no memory stop: a long test run passes 128 MB
         $this->assertNotNull($this->conversation()->fresh()->unanswered_since);
         $this->assertNotNull($this->actingAs($owner)->getJson('/api/v1/whatsapp/chats')->json('data.chats.0.waiting_since'));
     }
@@ -1647,7 +1647,7 @@ class WhatsAppIntakeTest extends TestCase
     private function worker(int $seconds): void
     {
         $this->travel($seconds)->seconds();
-        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
+        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true, '--memory' => 0]); // no memory stop: a long test run passes 128 MB
     }
 
     // ── The owner's chatbot texts (Hontal shows the page and approves every change) ──
@@ -1895,7 +1895,7 @@ class WhatsAppIntakeTest extends TestCase
         // A new customer who only greets: the usual greeting; the form once they say they want to order
         $this->say2('pagi kak');
         $this->travel(6)->minutes();
-        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
+        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true, '--memory' => 0]); // no memory stop: a long test run passes 128 MB
         $chatB = WaIntake::withoutGlobalScope(MerchantScope::class)->where('wa_id', '6281200005678')->latest('id')->firstOrFail();
         $botB = fn () => WaMessage::withoutGlobalScope(MerchantScope::class)->where('wa_intake_id', $chatB->id)->where('event', 'intake_bot')->orderBy('id')->pluck('body')->all();
         $this->assertSame([IntakeReplies::DEFAULT_GREETING], $botB());

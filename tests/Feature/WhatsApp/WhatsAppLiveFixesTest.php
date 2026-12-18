@@ -57,7 +57,7 @@ class WhatsAppLiveFixesTest extends TestCase
 
     private function work(): void
     {
-        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true]);
+        Artisan::call('queue:work', ['connection' => 'database', '--queue' => 'whatsapp', '--stop-when-empty' => true, '--memory' => 0]); // no memory stop: a long test run passes 128 MB
     }
 
     private function webhook(string $field, array $value): void
