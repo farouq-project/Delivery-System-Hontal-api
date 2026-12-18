@@ -549,11 +549,29 @@ class WhatsAppSettingsController extends Controller
             'open_to_merchants' => MetaPlatform::openToMerchants() || app(\App\Services\FeatureManager::class)->isEnabled($merchantId, 'whatsapp_signup'),
             'app_id' => MetaPlatform::appId(), 'config_id' => MetaPlatform::configId(), 'version' => MetaPlatform::version(),
             'graph_version' => config('whatsapp.graph_version'),
+            'prefill' => $this->signupPrefill($merchantId),
             'pending' => $pending ? [
                 'display_phone_number' => $pending->display_phone_number, 'verified_name' => $pending->verified_name,
                 'is_on_biz_app' => $pending->is_on_biz_app, 'onboarded_at' => $pending->onboarded_at,
             ] : null,
         ];
+    }
+
+    /**
+     * What Meta's signup form starts with (its business portfolio screen; the client can still edit
+     * it): name, email, country, and the published Hontal business page as the website.
+     */
+    private function signupPrefill(int $merchantId): array
+    {
+        $merchant = Merchant::withoutGlobalScopes()->find($merchantId);
+        $page = \App\Models\MerchantPublicPage::where('merchant_id', $merchantId)->where('enabled', true)->first();
+        return array_filter([
+            'name' => $merchant?->company_name ? mb_substr($merchant->company_name, 0, 75) : null,
+            'email' => $merchant?->email && filter_var($merchant->email, FILTER_VALIDATE_EMAIL) ? $merchant->email : null,
+            'website' => $page ? \App\Services\BusinessPage::url($page->slug) : null,
+            'country' => 'ID',
+            'timezone' => 'UTC+07:00',
+        ]);
     }
 
     private function validateTemplate(Request $request, int $merchantId, ?WaTemplate $template = null): array

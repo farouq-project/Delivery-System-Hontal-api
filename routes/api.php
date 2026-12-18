@@ -71,6 +71,8 @@ Route::prefix('v1')->group(function () {
     // ─── PUBLIC TRACKING (no auth) ────────────────────────────────────
     Route::middleware('throttle:60,1')->get('track/{token}', [TrackingController::class, 'show']);
     Route::middleware('throttle:120,1')->get('track/{token}/meta', [TrackingController::class, 'meta']); // link previews
+    // A merchant's published business page (app.hontal.id/toko/{slug})
+    Route::middleware('throttle:120,1')->get('public/business-pages/{slug}', [\App\Http\Controllers\Api\V1\BusinessPageController::class, 'publicShow'])->where('slug', '[A-Za-z0-9-]{1,60}');
 
     // ─── UNAUTHENTICATED UTILITIES ───────────────────────────────────
     Route::middleware('throttle:30,1')->get('utils/parse-maps-link', function (\Illuminate\Http\Request $request) {
@@ -344,6 +346,12 @@ Route::prefix('v1')->group(function () {
         Route::post('conversations/{conversation}/resolve', [WhatsAppSettingsController::class, 'resolveAttention']);
         Route::post('templates/copy-standard', [WhatsAppSettingsController::class, 'copyStandardTemplates']);
         Route::post('templates/{template}/submit', [WhatsAppSettingsController::class, 'submitTemplate']);
+    });
+
+    // ─── PUBLIC BUSINESS PAGE (the owner publishes it and picks what shows) ───
+    Route::middleware(['auth:sanctum', 'role:merchant_owner'])->group(function () {
+        Route::get('business-page', [\App\Http\Controllers\Api\V1\BusinessPageController::class, 'show']);
+        Route::put('business-page', [\App\Http\Controllers\Api\V1\BusinessPageController::class, 'update']);
     });
 
     // ─── WHATSAPP EMBEDDED SIGNUP ("Hubungkan WhatsApp": merchant owners and Hontal admins) ───
