@@ -19,7 +19,7 @@ return [
         '#^http://10\.\d+\.\d+\.\d+(:\d+)?$#',
     ],
     'allowed_headers' => ['*'],
-    'exposed_headers' => [],
+    'exposed_headers' => ['Content-Disposition'], // the file name of chat exports
     'max_age' => 0,
     'supports_credentials' => true,
 ];
