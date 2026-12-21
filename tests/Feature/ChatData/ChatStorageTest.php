@@ -153,6 +153,28 @@ class ChatStorageTest extends TestCase
         $this->assertSame([], Storage::disk('local')->allFiles());
     }
 
+    public function test_a_large_export_has_every_message_once_grouped_by_conversation(): void
+    {
+        [$merchant, , $account] = $this->merchantWithWhatsApp();
+        $conversations = collect(['6281200000001', '6281200000002'])->map(fn ($wa) => WaConversation::withoutGlobalScope(MerchantScope::class)
+            ->create(['merchant_id' => $merchant->id, 'wa_account_id' => $account->id, 'wa_id' => $wa]));
+        $rows = [];
+        for ($i = 0; $i < 600; $i++) { // interleaved: the two chats alternate
+            $c = $conversations[$i % 2];
+            $rows[] = ['merchant_id' => $merchant->id, 'wa_account_id' => $account->id, 'wa_conversation_id' => $c->id, 'direction' => 'inbound',
+                'type' => 'text', 'wa_id' => $c->wa_id, 'wamid' => "wamid.B{$i}", 'body' => "pesan {$i}", 'status' => 'received',
+                'created_at' => now()->subMinutes(600 - $i), 'updated_at' => now()];
+        }
+        WaMessage::insert($rows);
+
+        $export = iterator_to_array(app(ChatExporter::class)->rows($merchant->id, now()->subDay(), now(), ['live'], false), false);
+        $this->assertCount(600, $export);
+        $this->assertCount(600, array_unique(array_column($export, 'text')));
+        // All of the first chat, then all of the second, each in order
+        $this->assertSame(array_fill(0, 300, 'live-' . $conversations[0]->id), array_column(array_slice($export, 0, 300), 'conversation_id'));
+        $this->assertSame(['pesan 0', 'pesan 2', 'pesan 598', 'pesan 1'], [$export[0]['text'], $export[1]['text'], $export[299]['text'], $export[300]['text']]);
+    }
+
     public function test_chat_text_for_outbound_rows_is_the_rendered_body(): void
     {
         $this->assertSame('Halo kak Sari, pesanan dikirim', ChatText::describe('template', ['messaging_product' => 'whatsapp', 'type' => 'template'], 'Halo kak Sari, pesanan dikirim'));

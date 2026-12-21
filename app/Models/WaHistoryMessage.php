@@ -16,7 +16,10 @@ class WaHistoryMessage extends Model
         static::addGlobalScope(new MerchantScope());
     }
 
-    protected $fillable = ['merchant_id', 'wa_account_id', 'wa_id', 'wamid', 'direction', 'type', 'body', 'status', 'sent_at', 'phase'];
+    protected $fillable = ['merchant_id', 'wa_account_id', 'wa_id', 'wamid', 'direction', 'type', 'body', 'status', 'sent_at', 'phase',
+        'payload', 'media_path', 'media_mime', 'media_size', 'media_status'];
 
-    protected $casts = ['sent_at' => 'datetime'];
+    protected $hidden = ['payload'];
+
+    protected $casts = ['sent_at' => 'datetime', 'payload' => 'array'];
 }

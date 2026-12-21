@@ -83,9 +83,15 @@ final class ChatExporter
     private function live(int $merchantId, Carbon $from, Carbon $to, bool $anonymize): Generator
     {
         $names = [];
-        $query = WaMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->whereBetween('created_at', [$from, $to])
-            ->orderBy('wa_conversation_id')->orderBy('id');
-        foreach ($query->lazyById(500) as $m) {
+        $range = fn () => WaMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->whereBetween('created_at', [$from, $to]);
+        // One conversation after the other, each in id order (lazyById pages on id alone, so it cannot sort by conversation)
+        $conversations = $range()->distinct()->orderBy('wa_conversation_id')->pluck('wa_conversation_id');
+        $all = (function () use ($range, $conversations) {
+            foreach ($conversations as $cid) {
+                yield from ($cid === null ? $range()->whereNull('wa_conversation_id') : $range()->where('wa_conversation_id', $cid))->lazyById(500);
+            }
+        })();
+        foreach ($all as $m) {
             $conversation = 'live-' . ($m->wa_conversation_id ?? 'none');
             if ($anonymize && !array_key_exists($conversation, $names)) {
                 $names[$conversation] = $this->liveNames($merchantId, $m->wa_conversation_id);
@@ -114,11 +120,13 @@ final class ChatExporter
                 $names[$conversation] = WaContact::withoutGlobalScopes()->where('wa_account_id', $h->wa_account_id)->where('wa_id', $h->wa_id)
                     ->get(['full_name', 'first_name'])->flatMap(fn ($c) => [$c->full_name, $c->first_name])->filter()->values()->all();
             }
+            $text = ChatText::describe((string) $h->type, $h->payload, $h->body);
+            $mediaId = ChatText::mediaId((string) $h->type, $h->payload);
             yield [
                 'conversation_id' => $conversation, 'source' => 'history', 'timestamp_wib' => $this->wib($h->sent_at),
                 'direction' => $h->direction, 'sender_role' => $h->direction === 'inbound' ? 'customer' : 'admin_app',
-                'message_type' => $h->type, 'text' => $anonymize ? $this->anonymizer->anonymize($h->body, $conversation, $names[$conversation]) : (string) $h->body,
-                'media_ref' => null, 'order_id' => null,
+                'message_type' => $h->type, 'text' => $anonymize ? $this->anonymizer->anonymize($text, $conversation, $names[$conversation]) : $text,
+                'media_ref' => $h->media_path ? 'file:' . $h->media_path : ($mediaId ? 'meta:' . $mediaId : null), 'order_id' => null,
             ];
         }
     }

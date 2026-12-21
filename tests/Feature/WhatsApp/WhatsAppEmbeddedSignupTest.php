@@ -95,6 +95,8 @@ class WhatsAppEmbeddedSignupTest extends TestCase
                     'components' => [['type' => 'BODY', 'text' => $t[0]]],
                 ])->values()->all()]),
                 $path === 'me' => Http::response(['id' => '1', 'name' => 'Hontal System User']),
+                str_contains($r->url(), 'lookaside.example') => Http::response('HISTORY-FILE', 200, ['Content-Type' => 'image/jpeg']),
+                str_starts_with($path, 'media-') => Http::response(['url' => "https://lookaside.example/{$path}", 'mime_type' => 'image/jpeg', 'id' => $path]),
                 default => Http::response(['messaging_product' => 'whatsapp', 'contacts' => [['wa_id' => '6281200001234']], 'messages' => [['id' => 'wamid.X']]]),
             };
         });
@@ -442,6 +444,40 @@ class WhatsAppEmbeddedSignupTest extends TestCase
         $c = WaContact::withoutGlobalScope(MerchantScope::class)->sole();
         $this->assertSame(['6281200001111', 'Bu Sari Warung'], [$c->wa_id, $c->full_name]);
         $this->assertNotNull($c->removed_at);
+    }
+
+    public function test_history_keeps_the_full_message_and_a_copy_of_its_media(): void
+    {
+        \Illuminate\Support\Facades\Storage::fake('local');
+        $this->configureMeta();
+        $this->detected();
+        [$merchant] = $this->owner();
+        $this->attachTo($merchant)->assertOk();
+        $this->actingAs($this->admin())->postJson('/api/v1/admin/whatsapp/onboarding/' . WaOnboarding::sole()->id . '/sync')->assertOk();
+        $meta = ['messaging_product' => 'whatsapp', 'metadata' => ['display_phone_number' => '6285100000001', 'phone_number_id' => self::PNID]];
+        $at = (string) now()->subDays(3)->timestamp;
+        $this->signedPost(['object' => 'whatsapp_business_account', 'entry' => [['id' => self::WABA, 'changes' => [['field' => 'history', 'value' => $meta + ['history' => [[
+            'metadata' => ['phase' => 0, 'chunk_order' => 1, 'progress' => 100], 'threads' => [['id' => '6281200001111', 'messages' => [
+                ['from' => '6281200001111', 'id' => 'wamid.HL', 'timestamp' => $at, 'type' => 'location', 'location' => ['latitude' => -6.9, 'longitude' => 107.6, 'name' => 'Rumah']],
+                ['from' => '6281200001111', 'id' => 'wamid.HI', 'timestamp' => $at, 'type' => 'image', 'image' => ['id' => 'media-h1', 'caption' => 'bukti transfer']],
+                ['from' => '6285100000001', 'id' => 'wamid.HD', 'timestamp' => $at, 'type' => 'document', 'document' => ['filename' => 'katalog.pdf']],
+            ]]],
+        ]]]]]]]], self::PLATFORM_SECRET)->assertOk();
+
+        $rows = WaHistoryMessage::withoutGlobalScope(MerchantScope::class)->get()->keyBy('wamid');
+        $this->assertSame('[location]', $rows['wamid.HL']->body); // the short form stays as before
+        $this->assertSame(-6.9, $rows['wamid.HL']->payload['location']['latitude']);
+        $this->assertSame('stored', $rows['wamid.HI']->media_status);
+        $this->assertNull($rows['wamid.HD']->media_status); // no media id: nothing to fetch
+        $this->assertStringStartsWith("wa-media/{$merchant->id}/history/", $rows['wamid.HI']->media_path);
+        $this->assertSame('HISTORY-FILE', \Illuminate\Support\Facades\Storage::disk('local')->get($rows['wamid.HI']->media_path));
+
+        $export = collect(iterator_to_array(app(\App\Services\ChatData\ChatExporter::class)
+            ->rows($merchant->id, now()->subDays(10), now(), ['history'], false), false))->keyBy('text');
+        $this->assertTrue($export->has('[lokasi] Rumah (-6.9, 107.6)'));
+        $this->assertSame('file:' . $rows['wamid.HI']->media_path, $export['[foto] bukti transfer']['media_ref']);
+        $this->assertSame(['history', 'admin_app'], [$export['[dokumen] katalog.pdf']['source'], $export['[dokumen] katalog.pdf']['sender_role']]);
+        $this->assertSame(0, WaMessage::withoutGlobalScope(MerchantScope::class)->count());
     }
 
     // ── Manual connection and credentials ─────────────────────────────────────────────

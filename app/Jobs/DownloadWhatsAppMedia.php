@@ -5,6 +5,7 @@ namespace App\Jobs;
 use App\Models\Scopes\MerchantScope;
 use App\Models\WaAccount;
 use App\Models\WaDataSetting;
+use App\Models\WaHistoryMessage;
 use App\Models\WaMessage;
 use App\Services\ChatData\ChatText;
 use App\Services\WhatsApp\WhatsAppClient;
@@ -19,7 +20,8 @@ use Illuminate\Support\Facades\Storage;
  * Keeps a copy of a photo, voice note, video, document or sticker a customer (or the business,
  * from the WhatsApp Business app) sent. Meta keeps media for a limited time and its download links
  * last minutes, so this runs on the WhatsApp queue right after the webhook. Stored privately as
- * wa-media/{merchant}/{yyyy}/{mm}/{message id}.{ext}; skipped once the merchant's limit is reached.
+ * wa-media/{merchant}/{yyyy}/{mm}/{message id}.{ext} (history sync: wa-media/{merchant}/history/…);
+ * skipped once the merchant's limit is reached.
  */
 class DownloadWhatsAppMedia implements ShouldQueue
 {
@@ -27,7 +29,8 @@ class DownloadWhatsAppMedia implements ShouldQueue
 
     public int $tries = 3;
 
-    public function __construct(public int $messageId)
+    /** @param string $source "live" (wa_messages) or "history" (wa_history_messages, the coexistence sync) */
+    public function __construct(public int $messageId, public string $source = 'live')
     {
         $this->onConnection(config('whatsapp.queue_connection'))->onQueue(config('whatsapp.queue'));
     }
@@ -39,7 +42,9 @@ class DownloadWhatsAppMedia implements ShouldQueue
 
     public function handle(WhatsAppClient $client): void
     {
-        $message = WaMessage::withoutGlobalScope(MerchantScope::class)->find($this->messageId);
+        $history = $this->source === 'history';
+        $message = ($history ? WaHistoryMessage::withoutGlobalScope(MerchantScope::class) : WaMessage::withoutGlobalScope(MerchantScope::class))
+            ->find($this->messageId);
         if (!$message || $message->media_status === 'stored') {
             return;
         }
@@ -51,7 +56,7 @@ class DownloadWhatsAppMedia implements ShouldQueue
         }
 
         $limit = WaDataSetting::for((int) $message->merchant_id)->media_limit_mb * 1024 * 1024;
-        $used = (int) WaMessage::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $message->merchant_id)->sum('media_size');
+        $used = self::used((int) $message->merchant_id);
         if ($used >= $limit) {
             $message->forceFill(['media_status' => 'over_limit'])->saveQuietly();
             return;
@@ -66,12 +71,19 @@ class DownloadWhatsAppMedia implements ShouldQueue
             }
             throw $e; // retried
         }
-        $path = sprintf('wa-media/%d/%s/%d.%s', $message->merchant_id, $message->created_at?->format('Y/m') ?? now()->format('Y/m'),
+        $path = sprintf('wa-media/%d/%s%s/%d.%s', $message->merchant_id, $history ? 'history/' : '', $message->created_at?->format('Y/m') ?? now()->format('Y/m'),
             $message->id, self::extension($file['mime'], (string) $message->type));
         Storage::disk(config('intake.proof_disk', 'local'))->put($path, $file['body']);
         $message->forceFill([
             'media_path' => $path, 'media_mime' => mb_substr($file['mime'], 0, 100), 'media_size' => strlen($file['body']), 'media_status' => 'stored',
         ])->saveQuietly();
+    }
+
+    /** Bytes of media the merchant keeps (live and history) */
+    public static function used(int $merchantId): int
+    {
+        return (int) WaMessage::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->sum('media_size')
+            + (int) WaHistoryMessage::withoutGlobalScope(MerchantScope::class)->where('merchant_id', $merchantId)->sum('media_size');
     }
 
     public static function extension(string $mime, string $type): string

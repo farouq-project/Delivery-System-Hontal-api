@@ -37,8 +37,9 @@ final class ChatDataService
                 'live_customers' => WaMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->where('direction', 'inbound')->count(),
                 'history' => WaHistoryMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->count(),
                 'imported' => WaImportedMessage::where('merchant_id', $merchantId)->count(),
-                'media_files' => WaMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->where('media_status', 'stored')->count(),
-                'media_mb' => round(WaMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->sum('media_size') / 1048576, 1),
+                'media_files' => WaMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->where('media_status', 'stored')->count()
+                    + WaHistoryMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->where('media_status', 'stored')->count(),
+                'media_mb' => round(\App\Jobs\DownloadWhatsAppMedia::used($merchantId) / 1048576, 1),
                 'first_at' => WaMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->min('created_at'),
             ],
             'batches' => WaImportBatch::where('merchant_id', $merchantId)->latest('id')->limit(50)->get()

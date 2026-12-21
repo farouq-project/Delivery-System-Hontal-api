@@ -30,7 +30,11 @@ final class ChatRetention
                 $deleted['files'] += $this->deleteFiles($rows->pluck('media_path')->filter()->all());
                 $deleted['messages'] += WaMessage::withoutGlobalScopes()->whereIn('id', $rows->pluck('id'))->delete();
             });
-        $deleted['history'] = WaHistoryMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->where('sent_at', '<', $cutoff)->delete();
+        WaHistoryMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->where('sent_at', '<', $cutoff)
+            ->select(['id', 'media_path'])->chunkById(500, function ($rows) use (&$deleted) {
+                $deleted['files'] += $this->deleteFiles($rows->pluck('media_path')->filter()->all());
+                $deleted['history'] += WaHistoryMessage::withoutGlobalScopes()->whereIn('id', $rows->pluck('id'))->delete();
+            });
         // Imported exports often hold old chats: they count from the day they were imported
         $deleted['imports'] = WaImportBatch::where('merchant_id', $merchantId)->where('created_at', '<', $cutoff)->get()
             ->each(fn (WaImportBatch $b) => $b->delete())->count();

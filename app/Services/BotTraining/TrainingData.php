@@ -102,7 +102,7 @@ final class TrainingData
             $turns = WaHistoryMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->where('wa_account_id', $t->wa_account_id)
                 ->where('wa_id', $t->wa_id)->orderBy('sent_at')->orderBy('id')->get()
                 ->map(fn ($h) => ['id' => $h->id, 'customer' => $h->direction === 'inbound', 'content' => $h->type !== 'reaction',
-                    'role' => 'admin_app', 'text' => (string) $h->body, 'at' => $h->sent_at])->all();
+                    'role' => 'admin_app', 'text' => \App\Services\ChatData\ChatText::describe((string) $h->type, $h->payload, $h->body), 'at' => $h->sent_at])->all();
             yield from $this->pair('history', 'history-' . $t->wa_account_id . '-' . substr(sha1((string) $t->wa_id), 0, 10), $turns, $names, $anon, null);
         }
     }

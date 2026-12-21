@@ -9,6 +9,8 @@ use App\Models\WaAccount;
 use App\Models\WaContact;
 use App\Models\WaHistoryMessage;
 use App\Models\WaOnboarding;
+use App\Jobs\DownloadWhatsAppMedia;
+use App\Services\ChatData\ChatText;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 
@@ -366,6 +368,7 @@ class EmbeddedSignup
             $progress = $chunk['metadata']['progress'] ?? null;
             $phase = $chunk['metadata']['phase'] ?? null;
             $rows = [];
+            $media = [];
             foreach ($chunk['threads'] ?? [] as $thread) {
                 $waId = preg_replace('/\D+/', '', (string) ($thread['id'] ?? ''));
                 foreach ($thread['messages'] ?? [] as $m) {
@@ -374,6 +377,10 @@ class EmbeddedSignup
                     }
                     $type = (string) ($m['type'] ?? 'unknown');
                     $from = preg_replace('/\D+/', '', (string) ($m['from'] ?? ''));
+                    $mediaId = ChatText::mediaId($type, $m);
+                    if ($mediaId) {
+                        $media[] = (string) $m['id'];
+                    }
                     $rows[] = [
                         'merchant_id' => $account->merchant_id, 'wa_account_id' => $account->id, 'wa_id' => mb_substr($waId ?: $from, 0, 40),
                         'wamid' => mb_substr((string) $m['id'], 0, 191), 'direction' => $from !== '' && $from === $business ? 'outbound' : 'inbound',
@@ -381,11 +388,24 @@ class EmbeddedSignup
                         'status' => isset($m['history_context']['status']) ? mb_substr((string) $m['history_context']['status'], 0, 20) : null,
                         'sent_at' => is_numeric($m['timestamp'] ?? null) ? Carbon::createFromTimestamp((int) $m['timestamp'])->setTimezone(config('app.timezone')) : null,
                         'phase' => is_numeric($phase) ? (int) $phase : null, 'created_at' => now(), 'updated_at' => now(),
+                        // The original message (location, contacts, file name …) and, for a file, a copy to fetch
+                        'payload' => json_encode($m, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE), 'media_status' => $mediaId ? 'pending' : null,
                     ];
                 }
             }
             foreach (array_chunk($rows, 500) as $part) {
                 $stored += WaHistoryMessage::insertOrIgnore($part);
+            }
+            // Meta sends files only for the last 14 days of history and its links expire: copy them now
+            foreach (array_chunk($media, 500) as $part) {
+                WaHistoryMessage::withoutGlobalScope(MerchantScope::class)->whereIn('wamid', $part)->where('media_status', 'pending')->pluck('id')
+                    ->each(function ($id) {
+                        try {
+                            DownloadWhatsAppMedia::dispatch((int) $id, 'history');
+                        } catch (\Throwable $e) {
+                            report($e); // the message is stored either way
+                        }
+                    });
             }
             if (is_numeric($progress)) {
                 $onboarding->update(['history_progress' => max((int) $onboarding->history_progress, min(100, (int) $progress))]);

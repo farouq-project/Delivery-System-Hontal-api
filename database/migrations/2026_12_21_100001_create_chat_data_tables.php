@@ -7,6 +7,7 @@ use Illuminate\Support\Facades\Schema;
 
 /**
  * Chat data for tuning each merchant's bot:
+ * - wa_history_messages: the original message (location, contacts, file names …) and the media copy.
  * - wa_messages / wa_conversations: the business-scoped user ID (customers without a phone
  *   number in the webhook) and the media file kept on our disk. Added without locking the busy
  *   tables (ALGORITHM=INSTANT on MariaDB/MySQL); every new column is nullable.
@@ -19,17 +20,31 @@ return new class extends Migration
 {
     private function addColumns(string $table, array $columns): void
     {
+        // Safe to run again after a partial failure: columns already there are skipped
+        $columns = array_filter($columns, fn ($name) => !Schema::hasColumn($table, $name), ARRAY_FILTER_USE_KEY);
+        if (!$columns) {
+            return;
+        }
         $driver = DB::connection()->getDriverName();
         if (in_array($driver, ['mysql', 'mariadb'], true)) {
             DB::statement('SET SESSION lock_wait_timeout = 5');
             $sql = implode(', ', array_map(fn ($c, $type) => "ADD COLUMN `{$c}` {$type} NULL", array_keys($columns), $columns));
-            DB::statement("ALTER TABLE `{$table}` {$sql}, ALGORITHM=INSTANT");
+            try {
+                DB::statement("ALTER TABLE `{$table}` {$sql}, ALGORITHM=INSTANT");
+            } catch (\Illuminate\Database\QueryException $e) {
+                // Older server without instant ADD COLUMN: online rebuild, reads and writes keep going
+                if (!str_contains($e->getMessage(), 'ALGORITHM')) {
+                    throw $e;
+                }
+                DB::statement("ALTER TABLE `{$table}` {$sql}, ALGORITHM=INPLACE, LOCK=NONE");
+            }
             return;
         }
         Schema::table($table, function (Blueprint $t) use ($columns) {
             foreach ($columns as $name => $type) {
                 match (true) {
                     str_starts_with($type, 'VARCHAR') => $t->string($name, (int) filter_var($type, FILTER_SANITIZE_NUMBER_INT))->nullable(),
+                    $type === 'LONGTEXT' => $t->longText($name)->nullable(),
                     default => $t->unsignedBigInteger($name)->nullable(),
                 };
             }
@@ -43,6 +58,10 @@ return new class extends Migration
             'media_size' => 'BIGINT UNSIGNED', 'media_status' => 'VARCHAR(20)',
         ]);
         $this->addColumns('wa_conversations', ['user_id' => 'VARCHAR(140)']);
+        $this->addColumns('wa_history_messages', [
+            'payload' => 'LONGTEXT', 'media_path' => 'VARCHAR(255)', 'media_mime' => 'VARCHAR(100)',
+            'media_size' => 'BIGINT UNSIGNED', 'media_status' => 'VARCHAR(20)',
+        ]);
 
         Schema::create('wa_data_settings', function (Blueprint $table) {
             $table->id();
