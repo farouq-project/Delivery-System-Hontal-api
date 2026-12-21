@@ -14,6 +14,8 @@ use App\Models\WaIntake;
 use App\Models\WaMessage;
 use App\Services\Intake\IntakeEngine;
 use App\Services\Intake\IntakeScheduler;
+use App\Jobs\DownloadWhatsAppMedia;
+use App\Services\ChatData\ChatText;
 use App\Services\WhatsApp\EmbeddedSignup;
 use App\Services\WhatsApp\MetaPlatform;
 use App\Services\WhatsApp\PhoneNumber;
@@ -102,6 +104,11 @@ class WhatsAppWebhookController extends Controller
                 }
                 $account->forceFill(['last_webhook_at' => now()])->saveQuietly();
                 $processed++;
+                try {
+                    \App\Jobs\PruneChats::daily((int) $account->merchant_id); // retention, at most once a day
+                } catch (\Throwable $e) {
+                    report($e);
+                }
             }
         }
 
@@ -210,28 +217,38 @@ class WhatsAppWebhookController extends Controller
     {
         foreach ($value['messages'] ?? [] as $m) {
             $waId = (string) ($m['from'] ?? '');
+            $userId = self::userId($m['from_user_id'] ?? collect($value['contacts'] ?? [])->first()['user_id'] ?? null);
+            $phoneless = $waId === '' && $userId !== null;
+            $waId = $phoneless ? self::userKey($userId) : $waId;
             if ($waId === '' || WaMessage::withoutGlobalScope(MerchantScope::class)->where('wamid', $m['id'] ?? '')->exists()) {
                 continue; // Meta can deliver the same event twice
             }
             $at   = $this->at($m['timestamp'] ?? null);
-            $name = collect($value['contacts'] ?? [])->firstWhere('wa_id', $waId)['profile']['name'] ?? null;
+            $contact = collect($value['contacts'] ?? [])->first(fn ($c) => ($c['wa_id'] ?? null) === $waId || ($userId && ($c['user_id'] ?? null) === $userId));
+            $name = $contact['profile']['name'] ?? $contact['profile']['username'] ?? null;
 
             $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->firstOrCreate(
                 ['wa_account_id' => $account->id, 'wa_id' => $waId],
-                ['merchant_id' => $account->merchant_id, 'customer_id' => $this->customerId((int) $account->merchant_id, $waId)],
+                ['merchant_id' => $account->merchant_id, 'user_id' => $userId,
+                 'customer_id' => $phoneless ? null : $this->customerId((int) $account->merchant_id, $waId)],
             );
 
             $type = (string) ($m['type'] ?? 'unknown');
+            $mediaId = ChatText::mediaId($type, $m);
             $message = WaMessage::create([
                 'merchant_id' => $account->merchant_id, 'wa_account_id' => $account->id, 'wa_conversation_id' => $conversation->id,
-                'direction' => 'inbound', 'type' => $type, 'wa_id' => $waId, 'wamid' => $m['id'] ?? null,
+                'direction' => 'inbound', 'type' => $type, 'wa_id' => $waId, 'user_id' => $userId, 'wamid' => $m['id'] ?? null,
                 'body' => $m['text']['body'] ?? $m[$type]['caption'] ?? "[{$type}]",
-                'payload' => $m, 'status' => 'received',
+                'payload' => $m, 'status' => 'received', 'media_status' => $mediaId ? 'pending' : null,
             ]);
             $conversation->update([
-                'profile_name' => $name ?? $conversation->profile_name,
+                'profile_name' => $name ?? $conversation->profile_name, 'user_id' => $conversation->user_id ?? $userId,
                 'last_inbound_at' => $at, 'last_message_at' => $at, 'unread_count' => $conversation->unread_count + 1,
             ]);
+            $this->keepMedia($message, $mediaId);
+            if ($phoneless) {
+                continue; // stored; without a phone number nothing can answer this customer
+            }
 
             if (!$message->isContent()) {
                 // A deleted message, a reaction, an edit: shown in the chat, never answered nor counted as a question
@@ -361,6 +378,9 @@ class WhatsAppWebhookController extends Controller
     {
         foreach ($echoes as $e) {
             $waId = (string) ($e['to'] ?? '');
+            $userId = self::userId($e['to_user_id'] ?? null);
+            $phoneless = $waId === '' && $userId !== null;
+            $waId = $phoneless ? self::userKey($userId) : $waId;
             if ($waId === '' || WaMessage::withoutGlobalScope(MerchantScope::class)->where('wamid', $e['id'] ?? '')->exists()) {
                 continue;
             }
@@ -369,17 +389,23 @@ class WhatsAppWebhookController extends Controller
 
             $conversation = WaConversation::withoutGlobalScope(MerchantScope::class)->firstOrCreate(
                 ['wa_account_id' => $account->id, 'wa_id' => $waId],
-                ['merchant_id' => $account->merchant_id, 'customer_id' => $this->customerId((int) $account->merchant_id, $waId)],
+                ['merchant_id' => $account->merchant_id, 'user_id' => $userId,
+                 'customer_id' => $phoneless ? null : $this->customerId((int) $account->merchant_id, $waId)],
             );
-            $orders = TrackingAutoReply::ordersOnTheWay((int) $account->merchant_id, $waId);
+            $orders = $phoneless ? collect() : TrackingAutoReply::ordersOnTheWay((int) $account->merchant_id, $waId);
+            $mediaId = ChatText::mediaId($type, $e);
             $echo = WaMessage::create([
                 'merchant_id' => $account->merchant_id, 'wa_account_id' => $account->id, 'wa_conversation_id' => $conversation->id,
                 'order_id' => $orders->count() === 1 ? $orders->first()->id : null, // shown in that order's WhatsApp log
-                'direction' => 'outbound', 'event' => 'app_reply', 'type' => $type, 'wa_id' => $waId, 'wamid' => $e['id'] ?? null,
+                'direction' => 'outbound', 'event' => 'app_reply', 'type' => $type, 'wa_id' => $waId, 'user_id' => $userId, 'wamid' => $e['id'] ?? null,
                 'body' => $e['text']['body'] ?? $e[$type]['caption'] ?? "[{$type}]",
-                'payload' => $e, 'status' => 'sent', 'sent_at' => $at,
+                'payload' => $e, 'status' => 'sent', 'sent_at' => $at, 'media_status' => $mediaId ? 'pending' : null,
             ]);
             $conversation->update(['last_outbound_at' => $at, 'last_message_at' => $at]);
+            $this->keepMedia($echo, $mediaId);
+            if ($phoneless) {
+                continue;
+            }
             $conversation->resolveQuestions('app_reply');
 
             try {
@@ -391,6 +417,32 @@ class WhatsAppWebhookController extends Controller
                 report($e);
             }
         }
+    }
+
+    /** A copy of the photo, voice note or file is kept (Meta's copy expires) */
+    private function keepMedia(WaMessage $message, ?string $mediaId): void
+    {
+        if (!$mediaId) {
+            return;
+        }
+        try {
+            DownloadWhatsAppMedia::dispatch($message->id);
+        } catch (\Throwable $e) {
+            report($e); // the message is stored either way
+        }
+    }
+
+    /** Meta's business-scoped user ID ("ID.1234…"), when the webhook has one */
+    private static function userId(mixed $value): ?string
+    {
+        $value = is_string($value) ? trim($value) : '';
+        return $value !== '' ? mb_substr($value, 0, 140) : null;
+    }
+
+    /** A customer known only by user ID gets a fixed 32-character key in place of a phone number (never a number we could message) */
+    private static function userKey(string $userId): string
+    {
+        return 'u' . substr(sha1($userId), 0, 31);
     }
 
     /** A Meta timestamp (Unix seconds) in the app's time zone; now when missing. */

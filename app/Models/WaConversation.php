@@ -17,7 +17,7 @@ class WaConversation extends Model
     }
 
     protected $fillable = [
-        'merchant_id', 'wa_account_id', 'wa_id', 'customer_id', 'profile_name',
+        'merchant_id', 'wa_account_id', 'wa_id', 'user_id', 'customer_id', 'profile_name',
         'last_inbound_at', 'last_outbound_at', 'last_message_at', 'unread_count',
         'needs_attention', 'attention_reason', 'attention_at', 'unanswered_since', 'unanswered_alerted_at', 'handled_at',
     ];

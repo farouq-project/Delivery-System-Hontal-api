@@ -202,6 +202,9 @@ class WhatsAppIntakeController extends Controller
         if ($proof && $disk->exists($proof)) {
             return $disk->response($proof, null, ['Cache-Control' => 'private, max-age=3600']);
         }
+        if ($message->media_path && $disk->exists($message->media_path)) {
+            return $disk->response($message->media_path, null, ['Cache-Control' => 'private, max-age=3600']); // kept when it arrived
+        }
         $stored = collect($disk->files("wa-media/{$message->merchant_id}"))->first(fn ($f) => str_starts_with(basename($f), "{$message->id}."));
         if (!$stored) {
             $mediaId = ($message->payload ?? [])[$message->type]['id'] ?? null;

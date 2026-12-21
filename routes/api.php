@@ -348,6 +348,15 @@ Route::prefix('v1')->group(function () {
         Route::post('templates/{template}/submit', [WhatsAppSettingsController::class, 'submitTemplate']);
     });
 
+    // ─── CHAT DATA (owner): consent, retention, own export, delete all ───
+    Route::middleware(['auth:sanctum', 'role:merchant_owner'])->prefix('chat-data')->group(function () {
+        Route::get('/',              [\App\Http\Controllers\Api\V1\ChatDataController::class, 'show']);
+        Route::put('settings',       [\App\Http\Controllers\Api\V1\ChatDataController::class, 'settings']);
+        Route::post('export/preview', [\App\Http\Controllers\Api\V1\ChatDataController::class, 'exportPreview']);
+        Route::post('export',        [\App\Http\Controllers\Api\V1\ChatDataController::class, 'export'])->middleware('throttle:20,1');
+        Route::post('delete-all',    [\App\Http\Controllers\Api\V1\ChatDataController::class, 'deleteAll'])->middleware('throttle:5,1');
+    });
+
     // ─── PUBLIC BUSINESS PAGE (the owner publishes it and picks what shows) ───
     Route::middleware(['auth:sanctum', 'role:merchant_owner'])->group(function () {
         Route::get('business-page', [\App\Http\Controllers\Api\V1\BusinessPageController::class, 'show']);
@@ -383,6 +392,19 @@ Route::prefix('v1')->group(function () {
 
     // ─── SUPER ADMIN PLATFORM ROUTES (Phase 5.2 / 5.2A / 5.3) ──────────────
     Route::middleware(['auth:sanctum', 'role:super_admin'])->prefix('admin')->group(function () {
+
+        // Chat data per merchant: imports of WhatsApp chat exports, exports, Hontal's switches (consent-gated, audited)
+        Route::prefix('chat-data')->group(function () {
+            Route::get('merchants',                                [\App\Http\Controllers\Api\V1\Admin\ChatDataController::class, 'merchants']);
+            Route::get('merchants/{merchant}',                    [\App\Http\Controllers\Api\V1\Admin\ChatDataController::class, 'show'])->whereNumber('merchant');
+            Route::put('merchants/{merchant}/settings',           [\App\Http\Controllers\Api\V1\Admin\ChatDataController::class, 'settings'])->whereNumber('merchant');
+            Route::post('merchants/{merchant}/import/preview',    [\App\Http\Controllers\Api\V1\Admin\ChatDataController::class, 'importPreview'])->whereNumber('merchant');
+            Route::post('merchants/{merchant}/import/again',      [\App\Http\Controllers\Api\V1\Admin\ChatDataController::class, 'importAgain'])->whereNumber('merchant');
+            Route::post('merchants/{merchant}/import',            [\App\Http\Controllers\Api\V1\Admin\ChatDataController::class, 'importSave'])->whereNumber('merchant');
+            Route::delete('batches/{batch}',                      [\App\Http\Controllers\Api\V1\Admin\ChatDataController::class, 'deleteBatch'])->whereNumber('batch');
+            Route::post('merchants/{merchant}/export/preview',    [\App\Http\Controllers\Api\V1\Admin\ChatDataController::class, 'exportPreview'])->whereNumber('merchant');
+            Route::post('merchants/{merchant}/export',            [\App\Http\Controllers\Api\V1\Admin\ChatDataController::class, 'export'])->whereNumber('merchant')->middleware('throttle:20,1');
+        });
 
         // WhatsApp Embedded Signup: accounts clients shared, attaching them to merchants, Hontal's Meta app
         Route::prefix('whatsapp')->group(function () {
