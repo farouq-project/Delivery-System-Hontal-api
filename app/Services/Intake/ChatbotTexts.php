@@ -143,7 +143,8 @@ final class ChatbotTexts
     /** @return list<array{id: int, title: ?string, phrases: list<string>, reply: string}> the merchant's live custom questions */
     public static function questions(int $merchantId): array
     {
-        return self::live($merchantId)['questions'];
+        // Plus the approved knowledge-base entries, only when Hontal switched them on for this merchant
+        return array_merge(self::live($merchantId)['questions'], \App\Services\BotTraining\KnowledgeBase::liveQuestions($merchantId));
     }
 
     /** The merchant's live texts (cached; forgotten when Hontal approves a change) */

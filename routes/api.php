@@ -406,6 +406,29 @@ Route::prefix('v1')->group(function () {
             Route::post('merchants/{merchant}/export',            [\App\Http\Controllers\Api\V1\Admin\ChatDataController::class, 'export'])->whereNumber('merchant')->middleware('throttle:20,1');
         });
 
+        // Bot training per merchant: analysis, knowledge base, drafts, evaluation, shadow mode (consent, anonymized)
+        Route::prefix('bot-training/merchants/{merchant}')->whereNumber('merchant')->group(function () {
+            Route::get('/',                          [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'show']);
+            Route::post('analyze',                   [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'analyze'])->middleware('throttle:6,1');
+            Route::get('labels',                     [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'labels']);
+            Route::put('labels/{label}',            [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'relabel'])->whereNumber('label');
+            Route::post('drafts',                    [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'drafts'])->middleware('throttle:4,1');
+            Route::post('kb',                        [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'saveEntry']);
+            Route::put('kb/{entry}',                [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'saveEntry'])->whereNumber('entry');
+            Route::post('kb/{entry}/{action}',     [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'entryAction'])->whereNumber('entry')->whereIn('action', ['approve', 'reject', 'archive']);
+            Route::get('kb-versions/{key}',         [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'versions']);
+            Route::put('style',                      [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'saveStyle']);
+            Route::post('style/{style}/approve',    [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'approveStyle'])->whereNumber('style');
+            Route::post('examples',                  [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'saveExample']);
+            Route::post('examples/{example}/{action}', [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'exampleAction'])->whereNumber('example')->whereIn('action', ['approve', 'reject', 'archive']);
+            Route::post('eval-sets',                 [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'createEvalSet']);
+            Route::post('eval-sets/{set}/run',      [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'runEval'])->whereNumber('set')->middleware('throttle:4,1');
+            Route::get('eval-runs/{run}',           [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'evalRun'])->whereNumber('run');
+            Route::put('eval-results/{result}',     [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'rateResult'])->whereNumber('result');
+            Route::get('shadow',                     [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'shadow']);
+            Route::put('shadow/{draft}',            [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'rateShadow'])->whereNumber('draft');
+        });
+
         // WhatsApp Embedded Signup: accounts clients shared, attaching them to merchants, Hontal's Meta app
         Route::prefix('whatsapp')->group(function () {
             $c = \App\Http\Controllers\Api\V1\Admin\WhatsAppOnboardingController::class;

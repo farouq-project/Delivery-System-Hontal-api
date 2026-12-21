@@ -50,7 +50,11 @@ class ChatDataController extends Controller
         ]);
         $settings = WaDataSetting::for($merchant->id);
         $before = $settings->only(array_keys($data));
+        if (!empty($data['shadow_mode']) && !$settings->training_consent) {
+            return response()->json(['message' => "Shadow mode uses the merchant's chats: it needs the merchant's consent first."], 422);
+        }
         $settings->fill($data)->save();
+        \App\Services\BotTraining\KnowledgeBase::forget($merchant->id); // kb_live reaches the bot at once
         WaDataAudit::record($merchant->id, $request->user(), 'settings', null, ['before' => $before, 'after' => $settings->only(array_keys($data))]);
         return $this->show($merchant);
     }

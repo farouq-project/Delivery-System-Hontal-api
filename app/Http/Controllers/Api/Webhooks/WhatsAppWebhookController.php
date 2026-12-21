@@ -15,6 +15,7 @@ use App\Models\WaMessage;
 use App\Services\Intake\IntakeEngine;
 use App\Services\Intake\IntakeScheduler;
 use App\Jobs\DownloadWhatsAppMedia;
+use App\Services\BotTraining\ShadowMode;
 use App\Services\ChatData\ChatText;
 use App\Services\WhatsApp\EmbeddedSignup;
 use App\Services\WhatsApp\MetaPlatform;
@@ -246,6 +247,7 @@ class WhatsAppWebhookController extends Controller
                 'last_inbound_at' => $at, 'last_message_at' => $at, 'unread_count' => $conversation->unread_count + 1,
             ]);
             $this->keepMedia($message, $mediaId);
+            $this->shadow(fn () => ShadowMode::consider($message)); // a draft only, never sent
             if ($phoneless) {
                 continue; // stored; without a phone number nothing can answer this customer
             }
@@ -403,6 +405,7 @@ class WhatsAppWebhookController extends Controller
             ]);
             $conversation->update(['last_outbound_at' => $at, 'last_message_at' => $at]);
             $this->keepMedia($echo, $mediaId);
+            $this->shadow(fn () => ShadowMode::linkReply($echo)); // the admin's real reply next to the bot's draft
             if ($phoneless) {
                 continue;
             }
@@ -429,6 +432,16 @@ class WhatsAppWebhookController extends Controller
             DownloadWhatsAppMedia::dispatch($message->id);
         } catch (\Throwable $e) {
             report($e); // the message is stored either way
+        }
+    }
+
+    /** Shadow mode never gets in the way of storing a message */
+    private function shadow(callable $step): void
+    {
+        try {
+            $step();
+        } catch (\Throwable $e) {
+            report($e);
         }
     }
 
