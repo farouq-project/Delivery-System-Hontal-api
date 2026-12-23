@@ -50,7 +50,7 @@ class CustomerQuestionAlert
         $this->alerts->send(
             (int) $account->merchant_id, $kind, self::TITLES[$kind] ?? self::TITLES['question'],
             $contact . ': ' . $said->map(fn ($s) => '“' . Str::limit($s, 200) . '”')->implode(' / ') . ' — ' . $situation . '.',
-            config('whatsapp.dashboard_url') . ($single ? '/orders?search=' . rawurlencode((string) $single->order_number) : '/settings?tab=whatsapp'),
+            config('whatsapp.dashboard_url') . ($single ? '/orders?search=' . rawurlencode((string) $single->order_number) : '/whatsapp?tab=alerts'),
             ['source_message_id' => $messages->first()?->id, 'order_id' => $single?->id],
             $whatsapp,
         );

@@ -357,7 +357,7 @@ final class MetaStatus
         }
         if (TenantWaSetting::forMerchant((int) $e->merchant_id)->alert_in_app) {
             foreach (app(AdminAlerts::class)->recipients((int) $e->merchant_id) as $user) {
-                AdminAlert::create($base + ['user_id' => $user->id, 'recipient' => $user->name, 'url' => '/settings?tab=whatsapp',
+                AdminAlert::create($base + ['user_id' => $user->id, 'recipient' => $user->name, 'url' => '/whatsapp',
                     'title' => mb_substr("WhatsApp: {$what}", 0, 190), 'body' => trim(($e->detail ?? '') . ($e->level === 'ok' ? '' : ' Hontal has been told.'))]);
             }
         }

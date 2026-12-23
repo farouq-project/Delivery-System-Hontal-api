@@ -35,6 +35,8 @@ final class ChatRetention
                 $deleted['files'] += $this->deleteFiles($rows->pluck('media_path')->filter()->all());
                 $deleted['history'] += WaHistoryMessage::withoutGlobalScopes()->whereIn('id', $rows->pluck('id'))->delete();
             });
+        // The ad a chat came from keeps the customer's number: it goes with the chats
+        \App\Models\WaAdReferral::withoutGlobalScopes()->where('merchant_id', $merchantId)->where('received_at', '<', $cutoff)->delete();
         // Imported exports often hold old chats: they count from the day they were imported
         $deleted['imports'] = WaImportBatch::where('merchant_id', $merchantId)->where('created_at', '<', $cutoff)->get()
             ->each(fn (WaImportBatch $b) => $b->delete())->count();
@@ -56,6 +58,7 @@ final class ChatRetention
                 });
             $deleted['history'] = WaHistoryMessage::withoutGlobalScopes()->where('merchant_id', $merchantId)->delete();
             $deleted['contacts'] = WaContact::withoutGlobalScopes()->where('merchant_id', $merchantId)->delete();
+            \App\Models\WaAdReferral::withoutGlobalScopes()->where('merchant_id', $merchantId)->delete();
             $deleted['imports'] = WaImportBatch::where('merchant_id', $merchantId)->get()->each(fn (WaImportBatch $b) => $b->delete())->count();
             // Conversations stay (chat orders point to them) without the customer's WhatsApp name or counters
             WaConversation::withoutGlobalScopes()->where('merchant_id', $merchantId)

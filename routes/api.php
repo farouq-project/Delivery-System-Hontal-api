@@ -306,6 +306,7 @@ Route::prefix('v1')->group(function () {
                 Route::get('customers', [GrowthDashboardController::class, 'customers']);
                 Route::get('reports',    [GrowthDashboardController::class, 'reports']);
                 Route::get('operations', [GrowthDashboardController::class, 'operations']);
+                Route::get('whatsapp-ads', [GrowthDashboardController::class, 'whatsappAds']);
 
                 Route::apiResource('marketing', MarketingCampaignController::class)
                     ->parameters(['marketing' => 'marketingCampaign'])

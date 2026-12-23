@@ -90,6 +90,23 @@ class IntakeReplies
         return $this->text('confirm_pin');
     }
 
+    /** The written address is near the pin the customer sent: the pin stays, the address is the driver's note */
+    public function pinWithNote(string $address): string
+    {
+        return $this->text('pin_with_note', ['alamat' => $address]);
+    }
+
+    /** The written address cannot be placed on the map: the pin stays with the note, asked once */
+    public function confirmPinNote(string $address): string
+    {
+        return $this->text('confirm_pin_note', ['alamat' => $address]);
+    }
+
+    public function addressNote(string $address): string
+    {
+        return $this->text('address_note', ['alamat' => $address]);
+    }
+
     public function askAddressDetail(): string
     {
         return $this->text('ask_address_detail');

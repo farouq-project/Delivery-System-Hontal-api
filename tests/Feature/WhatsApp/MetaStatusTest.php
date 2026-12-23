@@ -106,7 +106,7 @@ class MetaStatusTest extends TestCase
 
         $this->assertSame(['/admin/whatsapp'], $this->alerts($this->admin)->pluck('url')->all());
         $this->assertStringContainsString('Toko Contoh', $this->alerts($this->admin)[0]->title);
-        $this->assertSame(['/settings?tab=whatsapp'], $this->alerts($this->owner)->pluck('url')->all());
+        $this->assertSame(['/whatsapp'], $this->alerts($this->owner)->pluck('url')->all());
 
         $this->account->refresh();
         $this->assertSame('active', $this->account->status); // sending is not touched

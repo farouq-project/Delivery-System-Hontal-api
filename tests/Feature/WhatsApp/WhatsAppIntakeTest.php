@@ -327,6 +327,69 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertStringNotContainsString('detail alamat', implode("\n", $this->bot()));
     }
 
+    /** A shared pin, then the customer corrects it in words ("bukan kak, alamatnya …") */
+    private function pinThenCorrection(string $words, ?array $geocode): void
+    {
+        [, $owner] = $this->shop();
+        if ($geocode) {
+            $this->geocodes[$words] = $geocode;
+        }
+        $this->say('pesan galon');
+        $this->ai->will($this->items(['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 1]));
+        $this->startOrder($owner);
+        $this->shareLocation(-6.9140, 107.6960);
+        $this->assertStringContainsString('Jl. Contoh No. 1, Ujungberung', $this->lastBot());
+        $this->ai->will(['intent' => 'reject', 'address_text' => $words]);
+        $this->say("oh bukan kak, alamatnya {$words}");
+    }
+
+    public function test_a_written_address_near_the_shared_pin_keeps_the_pin_and_becomes_the_drivers_note(): void
+    {
+        $this->pinThenCorrection('Jl. Wangsa Kencana No. 5', ['formatted_address' => 'Jl. Wangsa Kencana No.5, Ujungberung, Bandung', 'place_id' => 'w5',
+            'geometry' => ['location' => ['lat' => -6.9143, 'lng' => 107.6963], 'location_type' => 'ROOFTOP'], 'types' => ['street_address']]); // about 45 m away
+
+        $intake = $this->intake();
+        $this->assertNotNull($intake->location_confirmed_at); // no loop: not asked to share the location again
+        $this->assertSame(['sharelock', -6.914, 107.696, 'Jl. Wangsa Kencana No. 5'],
+            [$intake->location_source, round((float) $intake->latitude, 4), round((float) $intake->longitude, 4), $intake->address_detail]);
+        $said = implode("\n", $this->bot());
+        $this->assertStringContainsString("Siap kak, lokasinya tetap dari pin tadi ya 😊\n📝 Catatan untuk kurir: Jl. Wangsa Kencana No. 5", $said);
+        $this->assertSame(1, WaMessage::withoutGlobalScope(MerchantScope::class)->where('event', 'intake_bot')->get()
+            ->filter(fn ($m) => ($m->payload['interactive']['type'] ?? null) === 'location_request_message')->count()); // only the first question
+    }
+
+    public function test_a_written_address_far_from_the_shared_pin_is_proposed_with_the_note(): void
+    {
+        $this->pinThenCorrection('Jl. Melati No. 5 Ujungberung', ['formatted_address' => 'Jl. Melati No.5, Ujungberung, Bandung', 'place_id' => 'm5',
+            'geometry' => ['location' => ['lat' => -6.9230, 'lng' => 107.7100], 'location_type' => 'ROOFTOP'], 'types' => ['street_address']]); // about 1.8 km away
+
+        $intake = $this->intake();
+        $this->assertSame(['geocoded', 'location_confirm', 'Jl. Melati No. 5 Ujungberung'], [$intake->location_source, $intake->pending_question, $intake->address_detail]);
+        $this->assertNull($intake->location_confirmed_at);
+        $pin = WaMessage::withoutGlobalScope(MerchantScope::class)->where('event', 'intake_bot')->where('type', 'location')->latest('id')->firstOrFail();
+        $this->assertEquals([-6.923, 107.71], [$pin->payload['location']['latitude'], $pin->payload['location']['longitude']]);
+        $this->assertSame("Titik di peta di atas sudah sesuai kak?\n📝 Catatan untuk kurir: Jl. Melati No. 5 Ujungberung
+[Sesuai] [Bukan, kirim lokasi]", $this->lastBot());
+
+        $this->tap('loc:yes');
+        $this->assertNotNull($this->intake()->location_confirmed_at);
+    }
+
+    public function test_a_written_address_not_on_the_map_keeps_the_pin_and_asks_once(): void
+    {
+        $this->pinThenCorrection('Gang Buntu dekat warung bu Imas', null);
+
+        $intake = $this->intake();
+        $this->assertSame(['sharelock', 'location_confirm', 'Gang Buntu dekat warung bu Imas'], [$intake->location_source, $intake->pending_question, $intake->address_detail]);
+        $this->assertSame(-6.914, round((float) $intake->latitude, 4)); // the shared pin stays
+        $this->assertSame("Alamatnya kami catat untuk kurir ya kak: Gang Buntu dekat warung bu Imas\nLokasinya tetap dari pin tadi, sudah pas kak?
+[Sesuai] [Bukan, kirim lokasi]", $this->lastBot());
+        $this->assertSame('button', $this->lastBotPayload()['interactive']['type']);
+
+        $this->tap('loc:yes');
+        $this->assertNotNull($this->intake()->location_confirmed_at);
+    }
+
     public function test_a_location_outside_the_radius_waits_for_the_admin_with_the_distance(): void
     {
         [, $owner] = $this->shop();
@@ -1561,13 +1624,21 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame($calls, count($this->ai->calls)); // no model
         $this->assertSame('items', $this->intake()->pending_question);
 
-        // Where inventory is kept: the stock in each selling unit
+        // Where inventory is kept: ready or habis, without numbers unless the merchant shows them
         app(\App\Services\FeatureManager::class)->enable($merchant, 'inventory');
         DB::table('products')->where('merchant_id', $merchant->id)->where('name', 'Aqua Galon 19L')->update(['stock_qty' => 7]);
         $this->say('stok galon masih ada?');
-        $this->assertStringStartsWith("Stoknya ya kak 😊\n• Aqua Galon 19L (galon): stok 7 galon — Rp 20.000", $this->lastBot());
+        $this->assertStringStartsWith("Stoknya ya kak 😊\n• Aqua Galon 19L (galon): ready — Rp 20.000", $this->lastBot());
         $this->say('gas ready?');
         $this->assertStringStartsWith("Stoknya ya kak 😊\n• Gas Elpiji 3 kg (tabung): habis", $this->lastBot());
+        $this->say('kak ada barang apa saja?');
+        $this->assertStringContainsString("• Aqua Galon 19L (galon) — Rp 20.000\n• Gas Elpiji 3 kg (tabung) — Rp 22.000 (habis)", $this->lastBot());
+
+        \App\Models\TenantWaSetting::forMerchant($merchant->id)->update(['intake_show_stock' => true]);
+        $this->say('stok galon masih ada?');
+        $this->assertStringStartsWith("Stoknya ya kak 😊\n• Aqua Galon 19L (galon): stok 7 galon — Rp 20.000", $this->lastBot());
+        $this->say('kak ada barang apa saja?');
+        $this->assertStringContainsString("• Aqua Galon 19L (galon) — Rp 20.000 (stok 7)", $this->lastBot());
 
         // Not a product of the shop: not answered from the catalogue
         $this->ai->will(['intent' => 'question', 'shop_must_answer' => true]);

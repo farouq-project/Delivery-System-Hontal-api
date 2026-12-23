@@ -31,6 +31,7 @@ use App\Services\WhatsApp\TrackingKeywords;
 use App\Services\WhatsApp\UnansweredWatcher;
 use App\Services\WhatsApp\UnknownMessageReminders;
 use App\Services\FeatureManager;
+use App\Services\LocationService;
 use App\Services\WhatsApp\WhatsAppClient;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
@@ -707,10 +708,39 @@ class IntakeEngine
 
     // ───────────────────────────── Location ─────────────────────────────
 
+    /** A written address next to a shared pin is a correction, not a new location, up to this far (km) */
+    private const NOTE_NEAR_KM = 0.5;
+    /** … when the written address could only be placed roughly (a street or an area) */
+    private const NOTE_NEAR_ROUGH_KM = 1.0;
+
     private function typedAddress(WaIntake $intake, string $text): void
     {
-        $intake->update(['address_detail' => Str::limit($text, 500, '')]); // the customer's words: house number, block, landmark
+        $note = Str::limit($text, 500, '');
+        // A pin the customer gave (sharelock, maps link, saved address) before writing this address
+        $pin = $intake->latitude !== null && in_array($intake->location_source, ['sharelock', 'maps_link', 'saved'], true)
+            ? [(float) $intake->latitude, (float) $intake->longitude] : null;
+        $intake->update(['address_detail' => $note]); // the customer's words: house number, block, landmark
         $geo = $this->location->geocode($text, (int) $intake->merchant_id);
+        if ($pin) {
+            // "bukan kak, alamatnya Wangsa Kencana no 5": near the pin, the pin stays and the words are the driver's
+            // note; far from it, the written address is proposed instead (with the note); not on the map, asked once
+            $km = $geo ? LocationService::distance($pin[0], $pin[1], $geo['latitude'], $geo['longitude']) : null;
+            $r = $this->replies($intake);
+            if ($km !== null && $km <= ($geo['precise'] ? self::NOTE_NEAR_KM : self::NOTE_NEAR_ROUGH_KM)) {
+                $this->confirmLocation($intake);
+                $this->say($intake, $r->pinWithNote($note));
+                return;
+            }
+            if (!$geo || !$geo['precise']) {
+                $intake->update(['location_confirmed_at' => null, 'pending_question' => 'location_confirm']);
+                $this->changed = true;
+                $this->buttons($intake, $r->confirmPinNote($note), ['loc:yes' => 'Sesuai', 'loc:no' => 'Bukan, kirim lokasi']);
+                $this->asked = 'location_confirm';
+                return;
+            }
+            $this->candidate($intake, $geo['latitude'], $geo['longitude'], 'geocoded', $geo['address'], $note);
+            return;
+        }
         if ($geo && $geo['precise']) {
             $this->candidate($intake, $geo['latitude'], $geo['longitude'], 'geocoded', $geo['address']);
             return;
@@ -722,7 +752,7 @@ class IntakeEngine
     }
 
     /** A proposed location: shown back to the customer, saved only when they confirm it */
-    private function candidate(WaIntake $intake, float $lat, float $lng, string $source, ?string $label): void
+    private function candidate(WaIntake $intake, float $lat, float $lng, string $source, ?string $label, ?string $note = null): void
     {
         $this->changed = true;
         if ($source !== 'geocoded') {
@@ -740,7 +770,7 @@ class IntakeEngine
             }
             $this->said = true;
             $this->send->pin($intake, $lat, $lng, (string) $label);
-            $this->buttons($intake, $r->confirmPin(), ['loc:yes' => 'Sesuai', 'loc:no' => 'Bukan, kirim lokasi']);
+            $this->buttons($intake, $r->confirmPin() . ($note ? "\n" . $r->addressNote($note) : ''), ['loc:yes' => 'Sesuai', 'loc:no' => 'Bukan, kirim lokasi']);
         } else {
             $this->buttons($intake, $this->withBreakdown($intake, $r->confirmShared((string) $label)), ['loc:yes' => 'Benar', 'loc:no' => 'Bukan']);
         }
@@ -1570,13 +1600,16 @@ class IntakeEngine
         $r = $this->replies($intake);
         $entries = $question['ids'] ? array_values(array_filter(array_map(fn ($id) => $catalogue->find($id), $question['ids']))) : $catalogue->entries();
         $tracked = app(FeatureManager::class)->isEnabled((int) $intake->merchant_id, 'inventory');
-        $lines = array_map(function (array $e) use ($question, $tracked) {
+        // Stock numbers only when the merchant shows them (WhatsApp → Chat orders); otherwise ready / habis
+        $numbers = $tracked && (bool) TenantWaSetting::forMerchant((int) $intake->merchant_id)->intake_show_stock;
+        $lines = array_map(function (array $e) use ($question, $tracked, $numbers) {
             $price = IntakeReplies::rupiah($e['price']);
             $units = IntakeCatalogue::unitsInStock($e);
             if ($question['kind'] === CatalogueQuestions::STOCK) {
-                return "• {$e['name']}: " . (!$tracked ? "ready — {$price}" : ($units > 0 ? "stok {$units} {$e['unit']} — {$price}" : 'habis'));
+                return "• {$e['name']}: " . (!$tracked ? "ready — {$price}" : ($units > 0 ? ($numbers ? "stok {$units} {$e['unit']}" : 'ready') . " — {$price}" : 'habis'));
             }
-            return "• {$e['name']} — {$price}" . ($tracked && $question['kind'] === CatalogueQuestions::LIST ? ($units > 0 ? " (stok {$units})" : ' (habis)') : '');
+            return "• {$e['name']} — {$price}" . ($tracked && $question['kind'] === CatalogueQuestions::LIST
+                ? ($units > 0 ? ($numbers ? " (stok {$units})" : '') : ' (habis)') : '');
         }, array_slice($entries, 0, self::CATALOGUE_LINES));
         $answer = $r->catalogue($question['kind'], $lines, max(0, count($entries) - self::CATALOGUE_LINES));
         if ($askWhich && $intake->isOpen()) {

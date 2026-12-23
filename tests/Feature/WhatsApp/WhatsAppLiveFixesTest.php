@@ -328,7 +328,7 @@ class WhatsAppLiveFixesTest extends TestCase
             $alerts->map(fn ($a) => "{$a->channel}:{$a->status}")->all());
         $this->assertSame('Pertanyaan pelanggan perlu dibalas', $alerts->first()->title);
         $this->assertStringContainsString('Sari (0812-0000-1234): “Sudah sampai mana kak?”', $alerts->first()->body);
-        $this->assertStringEndsWith('/settings?tab=whatsapp', $alerts->first()->url);
+        $this->assertStringEndsWith('/whatsapp?tab=alerts', $alerts->first()->url);
         Http::assertSent(fn (Request $r) => str_starts_with($r->url(), 'https://fcm.googleapis.com/')
             && $r->hasHeader('Content-Encoding', 'aes128gcm') && str_starts_with($r->header('Authorization')[0], 'vapid t='));
 

@@ -92,7 +92,7 @@ class WhatsAppUnansweredTest extends TestCase
         $alert = $this->alerts()->sole();
         $this->assertSame('Pesan pelanggan belum dibalas', $alert->title);
         $this->assertSame('Sari (0812-0000-1234): “Kak, besok bisa kirim 3 galon?” — belum dibalas 11 menit.', $alert->body);
-        $this->assertStringEndsWith('/settings?tab=whatsapp', $alert->url);
+        $this->assertStringEndsWith('/whatsapp?tab=alerts', $alert->url);
 
         // Listed as waiting in Settings, with when it started and how the admins were alerted
         $this->actingAs($owner)->getJson('/api/v1/whatsapp/attention')

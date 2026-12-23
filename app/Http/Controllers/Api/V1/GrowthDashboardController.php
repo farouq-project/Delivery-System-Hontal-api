@@ -56,6 +56,18 @@ class GrowthDashboardController extends Controller
         return null;
     }
 
+    /** Click-to-WhatsApp ads, counted from the chats (see AdReferrals) */
+    public function whatsappAds(Request $request): JsonResponse
+    {
+        if ($err = $this->guard($request)) return $err;
+        $days = max(7, min(365, (int) $request->query('days', 30)));
+        $merchantId = $this->merchantId($request);
+        $tz = Merchant::withoutGlobalScopes()->whereKey($merchantId)->value('timezone') ?: 'Asia/Jakarta';
+        $to = now($tz);
+        $from = $to->copy()->subDays($days - 1)->startOfDay();
+        return response()->json(['data' => app(\App\Services\WhatsApp\AdReferrals::class)->report($merchantId, $from, $to)]);
+    }
+
     private function merchantId(Request $request): int
     {
         $user = $request->user();

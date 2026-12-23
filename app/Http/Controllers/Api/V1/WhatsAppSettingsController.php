@@ -92,6 +92,7 @@ class WhatsAppSettingsController extends Controller
             'payment_gateway_sandbox'  => 'sometimes|boolean',
             'intake_followup_ai_cap'   => 'sometimes|integer|min:1|max:50',
             'intake_auto_start_minutes' => 'sometimes|nullable|integer|min:1|max:60',
+            'intake_show_stock'        => 'sometimes|boolean',
             'intake_reply_delay_min'   => 'sometimes|integer|min:0|max:600',
             'intake_reply_delay_max'   => 'sometimes|integer|min:0|max:600',
             'intake_remind_minutes'    => 'sometimes|integer|min:1|max:1380',
@@ -498,7 +499,7 @@ class WhatsAppSettingsController extends Controller
                 'recipients'       => app(AdminAlerts::class)->recipients($merchantId)->count(),
             ],
             'auto_reply_defaults' => ['keywords' => TenantWaSetting::DEFAULT_KEYWORDS, 'text' => TenantWaSetting::DEFAULT_REPLY],
-            'intake' => $settings->only(['intake_enabled', 'intake_keywords_enabled', 'intake_keywords', 'intake_ai_budget_usd',
+            'intake' => $settings->only(['intake_enabled', 'intake_keywords_enabled', 'intake_keywords', 'intake_ai_budget_usd', 'intake_show_stock',
                                          'intake_cod_enabled', 'intake_transfer_enabled', 'intake_bank_details',
                                          'payment_gateway_enabled', 'payment_gateway', 'payment_gateway_client_key', 'payment_gateway_sandbox',
                                          'intake_greeting', 'intake_bot_reply', 'intake_cannot_answer', 'intake_change_reply'])

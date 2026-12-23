@@ -33,7 +33,7 @@ class TenantWaSetting extends Model
         'payment_gateway_enabled', 'payment_gateway', 'payment_gateway_server_key', 'payment_gateway_client_key', 'payment_gateway_sandbox',
         'intake_greeting', 'intake_bot_reply', 'intake_cannot_answer', 'intake_change_reply', 'intake_followup_ai_cap',
         'intake_reply_delay_min', 'intake_reply_delay_max',
-        'intake_remind_minutes', 'intake_expire_minutes', 'intake_order_form', 'intake_auto_start_minutes',
+        'intake_remind_minutes', 'intake_expire_minutes', 'intake_order_form', 'intake_auto_start_minutes', 'intake_show_stock',
     ];
 
     /** The gateway's server key is a secret: encrypted at rest and never sent to the browser */
@@ -74,6 +74,7 @@ class TenantWaSetting extends Model
         'intake_remind_minutes'    => 'integer',
         'intake_expire_minutes'    => 'integer',
         'intake_order_form'        => 'boolean',
+        'intake_show_stock'        => 'boolean',
         'intake_auto_start_minutes' => 'integer',
     ];
 
