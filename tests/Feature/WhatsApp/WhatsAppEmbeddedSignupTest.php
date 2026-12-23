@@ -13,6 +13,7 @@ use App\Models\WaHistoryMessage;
 use App\Models\WaMessage;
 use App\Models\WaOnboarding;
 use App\Models\WaTemplate;
+use App\Services\WhatsApp\EmbeddedSignup;
 use App\Services\WhatsApp\HontalTemplates;
 use App\Services\WhatsApp\MetaPlatform;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -324,6 +325,57 @@ class WhatsAppEmbeddedSignupTest extends TestCase
         // Shared again: detected for an admin to attach again
         $this->signedPost($this->accountUpdate('PARTNER_ADDED'), self::PLATFORM_SECRET)->assertOk();
         $this->assertSame('detected', $o->fresh()->status);
+    }
+
+    public function test_meta_reconnecting_an_offboarded_account_attaches_it_again(): void
+    {
+        $this->configureMeta();
+        $this->detected();
+        [$merchant] = $this->owner();
+        $this->attachTo($merchant)->assertOk();
+        // ACCOUNT_OFFBOARDED / ACCOUNT_RECONNECTED name the account in the entry, without waba_info
+        $notice = fn (string $event) => ['object' => 'whatsapp_business_account', 'entry' => [['id' => self::WABA, 'time' => now()->timestamp,
+            'changes' => [['field' => 'account_update', 'value' => ['event' => $event]]]]]];
+
+        $this->signedPost($notice('ACCOUNT_OFFBOARDED'), self::PLATFORM_SECRET)->assertOk();
+        $o = WaOnboarding::sole();
+        $account = WaAccount::withoutGlobalScope(MerchantScope::class)->findOrFail($o->wa_account_id);
+        $this->assertSame(['removed', 'error'], [$o->status, $account->fresh()->status]);
+        $this->assertStringStartsWith(EmbeddedSignup::ENDED, $account->fresh()->last_error);
+
+        $sent = Http::recorded()->count();
+        $this->signedPost($notice('ACCOUNT_RECONNECTED'), self::PLATFORM_SECRET)->assertOk();
+        $this->assertSame(['attached', null, 'ACCOUNT_RECONNECTED'], [$o->fresh()->status, $o->fresh()->removed_reason, $o->fresh()->last_event]);
+        $this->assertSame(['active', null], [$account->fresh()->status, $account->fresh()->last_error]);
+        $this->assertSame((int) $merchant->id, (int) $o->fresh()->merchant_id);
+        $this->assertSame($sent, Http::recorded()->count()); // nothing sent to Meta
+    }
+
+    public function test_refresh_reattaches_a_reconnected_account_so_its_sync_can_still_run(): void
+    {
+        $this->configureMeta();
+        $this->detected();
+        [$merchant] = $this->owner();
+        $this->attachTo($merchant)->assertOk();
+        $o = WaOnboarding::sole();
+        // Left "removed" by an offboarding notice although Meta reconnected the number (before this fix)
+        $o->update(['status' => 'removed', 'removed_reason' => 'ACCOUNT_OFFBOARDED', 'last_event' => 'ACCOUNT_RECONNECTED']);
+        $admin = $this->admin();
+        $this->actingAs($admin)->getJson('/api/v1/admin/whatsapp/onboarding')->assertOk()
+            ->assertJsonPath('data.onboardings.0.status', 'removed')->assertJsonPath('data.onboardings.0.sync.possible', false);
+
+        // Meta does not report the number as connected: stays removed
+        $this->number = ['is_on_biz_app' => true, 'platform_type' => 'CLOUD_API', 'status' => 'BANNED'];
+        $this->actingAs($admin)->postJson("/api/v1/admin/whatsapp/onboarding/{$o->id}/refresh")->assertOk();
+        $this->assertSame('removed', $o->fresh()->status);
+
+        $this->number = ['is_on_biz_app' => true, 'platform_type' => 'CLOUD_API', 'status' => 'CONNECTED'];
+        $this->actingAs($admin)->postJson("/api/v1/admin/whatsapp/onboarding/{$o->id}/refresh")->assertOk()
+            ->assertJsonPath('data.onboardings.0.status', 'attached')->assertJsonPath('data.onboardings.0.sync.possible', true);
+        $this->assertSame(0, Http::recorded(fn (Request $r) => str_ends_with($r->url(), '/smb_app_data'))->count());
+
+        $this->actingAs($admin)->postJson("/api/v1/admin/whatsapp/onboarding/{$o->id}/sync")->assertOk();
+        $this->assertSame(['req-smb_app_state_sync', 'req-history'], [$o->fresh()->contacts_sync_request_id, $o->fresh()->history_sync_request_id]);
     }
 
     // ── Templates ─────────────────────────────────────────────────────────────────────

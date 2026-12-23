@@ -31,6 +31,9 @@ use Illuminate\Support\Facades\DB;
  */
 class EmbeddedSignup
 {
+    /** How the account's error starts after Meta ended the connection (ACCOUNT_OFFBOARDED, PARTNER_REMOVED …) */
+    public const ENDED = 'The WhatsApp connection ended in Meta';
+
     public const FINISH_EVENTS = ['FINISH', 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING', 'FINISH_ONLY_WABA'];
 
     /** History webhook error: the business chose not to share its chats */
@@ -146,8 +149,11 @@ class EmbeddedSignup
             $onboarding->status = 'removed';
             $onboarding->removed_reason = mb_substr($reason, 0, 60);
             if ($account = $this->accountOf($onboarding)) {
-                $account->update(['status' => 'error', 'last_error' => "The WhatsApp connection ended in Meta ({$reason}). Connect the number again with “Hubungkan WhatsApp”."]);
+                $account->update(['status' => 'error', 'last_error' => self::ENDED . " ({$reason}). Meta may reconnect it; otherwise connect the number again with “Hubungkan WhatsApp”."]);
             }
+        }
+        if ($event === 'ACCOUNT_RECONNECTED') {
+            $this->reattach($onboarding);
         }
         $onboarding->save();
         return $onboarding;
@@ -210,6 +216,10 @@ class EmbeddedSignup
                 }
             }
             $onboarding->last_error = null;
+            // Meta ended the connection earlier and the number works again: attached as before
+            if ($onboarding->status === 'removed' && strtoupper((string) ($chosen['status'] ?? '')) === 'CONNECTED') {
+                $this->reattach($onboarding);
+            }
             $onboarding->save();
         } catch (WhatsAppApiException $e) {
             $onboarding->update(['last_error' => $e->getMessage()]);
@@ -458,6 +468,23 @@ class EmbeddedSignup
         $token = $this->graph->businessTokenFor($onboarding->owner_business_id);
         $onboarding->update(['business_token' => $token, 'token_source' => 'system_user']);
         return $token;
+    }
+
+    /**
+     * Undoes the ACCOUNT_OFFBOARDED handling once Meta reconnects the account: the onboarding is
+     * attached again to the merchant it had, and the account's "connection ended" error is cleared.
+     * Nothing is sent to Meta and no switch changes. Saves the account; the caller saves the onboarding.
+     */
+    private function reattach(WaOnboarding $onboarding): void
+    {
+        if ($onboarding->status === 'removed' && $onboarding->merchant_id && $onboarding->wa_account_id) {
+            $onboarding->status = 'attached';
+            $onboarding->removed_reason = null;
+        }
+        $account = $this->accountOf($onboarding);
+        if ($account && $account->status === 'error' && str_starts_with((string) $account->last_error, self::ENDED)) {
+            $account->update(['status' => 'active', 'last_error' => null]);
+        }
     }
 
     private function accountOf(WaOnboarding $onboarding): ?WaAccount
