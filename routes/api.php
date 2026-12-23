@@ -335,6 +335,7 @@ Route::prefix('v1')->group(function () {
         Route::put('settings',              [WhatsAppSettingsController::class, 'updateSettings']);
         Route::post('account',              [WhatsAppSettingsController::class, 'connect']);
         Route::post('account/refresh',      [WhatsAppSettingsController::class, 'refresh']);
+        Route::post('account/meta-check',   [WhatsAppSettingsController::class, 'metaCheck'])->middleware('throttle:6,1');
         Route::delete('account',            [WhatsAppSettingsController::class, 'disconnect']);
         Route::post('test',                 [WhatsAppSettingsController::class, 'test']);
         Route::get('templates',             [WhatsAppSettingsController::class, 'templates']);
@@ -441,6 +442,7 @@ Route::prefix('v1')->group(function () {
             Route::post('onboarding/{onboarding}/templates',   [$c, 'copyTemplates'])->whereNumber('onboarding');
             Route::get('onboarding/{onboarding}/templates',    [$c, 'templates'])->whereNumber('onboarding');
             Route::post('onboarding/{onboarding}/ignore',      [$c, 'ignore'])->whereNumber('onboarding');
+            Route::post('accounts/{account}/meta-check',       [$c, 'metaCheck'])->whereNumber('account')->middleware('throttle:12,1');
         });
 
         // The owners' chatbot texts: which merchants see the page, and approving their changes

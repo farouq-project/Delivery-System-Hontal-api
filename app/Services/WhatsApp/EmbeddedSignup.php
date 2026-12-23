@@ -116,7 +116,7 @@ class EmbeddedSignup
         $event = (string) ($value['event'] ?? '');
         $wabaId = $this->id($value['waba_info']['waba_id'] ?? null);
         $owner = $this->id($value['waba_info']['owner_business_id'] ?? null);
-        $payload = array_intersect_key($value, array_flip(['event', 'waba_info', 'disconnection_info']));
+        $payload = array_intersect_key($value, array_flip(['event', 'waba_info', 'disconnection_info', 'ban_info', 'violation_info', 'restriction_info', 'lock_info']));
 
         if (in_array($event, ['PARTNER_ADDED', 'PARTNER_APP_INSTALLED'], true) && $wabaId) {
             $onboarding = WaOnboarding::firstOrNew(['waba_id' => $wabaId]);
@@ -138,24 +138,31 @@ class EmbeddedSignup
         // ACCOUNT_OFFBOARDED / ACCOUNT_RECONNECTED name the account in the entry, the others in waba_info
         $wabaId ??= $this->id($entryId);
         $onboarding = $wabaId ? WaOnboarding::where('waba_id', $wabaId)->first() : null;
-        if (!$onboarding) {
-            return null;
-        }
-        $onboarding->last_event = $event ?: $onboarding->last_event;
-        $onboarding->payload = $payload;
+        if ($onboarding) {
+            $onboarding->last_event = $event ?: $onboarding->last_event;
+            $onboarding->payload = $payload;
 
-        if (in_array($event, ['PARTNER_REMOVED', 'PARTNER_APP_UNINSTALLED', 'ACCOUNT_OFFBOARDED'], true)) {
-            $reason = (string) ($value['disconnection_info']['reason'] ?? $event);
-            $onboarding->status = 'removed';
-            $onboarding->removed_reason = mb_substr($reason, 0, 60);
-            if ($account = $this->accountOf($onboarding)) {
-                $account->update(['status' => 'error', 'last_error' => self::ENDED . " ({$reason}). Meta may reconnect it; otherwise connect the number again with “Hubungkan WhatsApp”."]);
+            if (in_array($event, ['PARTNER_REMOVED', 'PARTNER_APP_UNINSTALLED', 'ACCOUNT_OFFBOARDED'], true)) {
+                $reason = (string) ($value['disconnection_info']['reason'] ?? $event);
+                $onboarding->status = 'removed';
+                $onboarding->removed_reason = mb_substr($reason, 0, 60);
+                if ($account = $this->accountOf($onboarding)) {
+                    $account->update(['status' => 'error', 'last_error' => self::ENDED . " ({$reason}). Meta may reconnect it; otherwise connect the number again with “Hubungkan WhatsApp”."]);
+                }
+            }
+            if ($event === 'ACCOUNT_RECONNECTED') {
+                $this->reattach($onboarding);
+            }
+            $onboarding->save();
+        }
+        // Violations, restrictions, disabled / reinstated, reconnected: kept, shown and alerted (also for manual connections)
+        if ($wabaId) {
+            try {
+                app(MetaStatus::class)->accountUpdate($wabaId, $value, $onboarding);
+            } catch (\Throwable $e) {
+                report($e);
             }
         }
-        if ($event === 'ACCOUNT_RECONNECTED') {
-            $this->reattach($onboarding);
-        }
-        $onboarding->save();
         return $onboarding;
     }
 

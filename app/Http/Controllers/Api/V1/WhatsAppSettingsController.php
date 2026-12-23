@@ -21,6 +21,7 @@ use App\Services\WhatsApp\ConnectionCheck;
 use App\Services\WhatsApp\FailureReasons;
 use App\Services\WhatsApp\HontalTemplates;
 use App\Services\WhatsApp\MetaPlatform;
+use App\Services\WhatsApp\MetaStatus;
 use App\Services\WhatsApp\PhoneNumber;
 use App\Services\WhatsApp\TemplateMessage;
 use App\Services\WhatsApp\WhatsAppApiException;
@@ -231,6 +232,16 @@ class WhatsAppSettingsController extends Controller
         abort_unless($account, 404, 'No WhatsApp number connected.');
         $this->checkConnection($account);
         return response()->json(['data' => $this->overview($merchantId)], $account->status === 'active' ? 200 : 422);
+    }
+
+    /** "Check with Meta": what Meta says about the number now (also ends a stale "connection ended") */
+    public function metaCheck(Request $request, MetaStatus $status): JsonResponse
+    {
+        $merchantId = $this->merchantId($request);
+        $account = $this->account($merchantId);
+        abort_unless($account, 404, 'No WhatsApp number connected.');
+        $result = $status->check($account, repair: true);
+        return response()->json(['data' => $this->overview($merchantId), 'check' => $result], $result['ok'] ? 200 : 422);
     }
 
     public function disconnect(Request $request): JsonResponse
@@ -469,6 +480,9 @@ class WhatsAppSettingsController extends Controller
     {
         $settings = TenantWaSetting::forMerchant($merchantId);
         $account  = $this->account($merchantId);
+        if ($account && in_array($account->status, ['active', 'error'], true)) {
+            \App\Jobs\CheckMetaStatus::soon($account->id); // Meta's view of the number, refreshed when old
+        }
         return [
             'settings' => $settings->only(['enabled', 'notify_assigned', 'notify_arriving', 'notify_delivered', 'notify_failed', 'eta_minutes', 'avg_speed_kmh',
                                            'stop_minutes', 'eta_fallback_minutes', 'failure_messages', 'admin_wa_number',
@@ -521,6 +535,7 @@ class WhatsAppSettingsController extends Controller
                 'is_on_biz_app' => $account->is_on_biz_app, 'platform_type' => $account->platform_type, 'number_status' => $account->number_status,
                 'webhook_subscribed' => $account->webhook_subscribed, 'subscribed_apps' => $account->subscribed_apps,
                 'subscription_error' => $account->subscription_error, 'checked_at' => $account->checked_at,
+                'meta' => MetaStatus::summary($account, forMerchant: true),
             ] : null,
             'signup' => $this->signup($merchantId),
             'webhook' => [

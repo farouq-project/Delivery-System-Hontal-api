@@ -133,6 +133,30 @@ class WhatsAppClient
         ]), $account);
     }
 
+    /** What Meta says about the number: status (CONNECTED, FLAGGED, BANNED …), display-name decision, quality, message limit */
+    public function metaNumber(WaAccount $account): array
+    {
+        return $this->call(fn (PendingRequest $http) => $http->get($this->url($account->phone_number_id), [
+            'fields' => 'status,name_status,quality_rating,messaging_limit_tier',
+        ]), $account);
+    }
+
+    /** What blocks or limits sending, per number, account, business and app (asked apart: a newer field) */
+    public function metaHealth(WaAccount $account): ?array
+    {
+        return $this->call(fn (PendingRequest $http) => $http->get($this->url($account->phone_number_id), [
+            'fields' => 'health_status',
+        ]), $account)['health_status'] ?? null;
+    }
+
+    /** Meta's review of the WhatsApp Business Account: APPROVED, PENDING or REJECTED */
+    public function metaReview(WaAccount $account): ?string
+    {
+        return $this->call(fn (PendingRequest $http) => $http->get($this->url((string) $account->waba_id), [
+            'fields' => 'account_review_status',
+        ]), $account)['account_review_status'] ?? null;
+    }
+
     /** Apps subscribed to the WhatsApp Business Account's webhooks; without one, nothing inbound arrives. */
     public function subscribedApps(WaAccount $account): array
     {

@@ -22,6 +22,10 @@ return [
     'queue_connection' => env('WHATSAPP_QUEUE_CONNECTION') ?: 'database',
     'queue'            => env('WHATSAPP_QUEUE') ?: 'whatsapp',
 
+    // Ask Meta about a number in the background when a WhatsApp page opens or messages arrive and
+    // the last check is old (see CheckMetaStatus). Checks after a notice from Meta always run.
+    'meta_auto_check'  => (bool) env('WHATSAPP_META_AUTO_CHECK', true),
+
     // Links in messages point to the public tracking page. Set TRACKING_BASE_URL (or FRONTEND_URL);
     // an empty value falls through to the next one. The URL button in the Meta template must use the same base.
     'tracking_base_url' => rtrim((string) (env('TRACKING_BASE_URL') ?: env('FRONTEND_URL') ?: 'https://app.hontal.id'), '/'),

@@ -10,7 +10,10 @@ use App\Models\WaContact;
 use App\Models\WaHistoryMessage;
 use App\Models\WaOnboarding;
 use App\Models\WaTemplate;
+use App\Jobs\CheckMetaStatus;
+use App\Models\WaMetaEvent;
 use App\Services\WhatsApp\EmbeddedSignup;
+use App\Services\WhatsApp\MetaStatus;
 use App\Services\WhatsApp\HontalTemplates;
 use App\Services\WhatsApp\MetaPlatform;
 use App\Services\WhatsApp\WhatsAppApiException;
@@ -73,6 +76,13 @@ class WhatsAppOnboardingController extends Controller
     public function refresh(WaOnboarding $onboarding): JsonResponse
     {
         return $this->act(fn () => $this->signup->refresh($onboarding));
+    }
+
+    /** "Check with Meta": the number's status now; also ends a stale "connection ended" once Meta says it is connected */
+    public function metaCheck(WaAccount $account, MetaStatus $status): JsonResponse
+    {
+        $result = $status->check($account, repair: true);
+        return response()->json(['data' => $this->overview(), 'check' => $result], $result['ok'] ? 200 : 422);
     }
 
     public function attach(Request $request, WaOnboarding $onboarding): JsonResponse
@@ -190,6 +200,27 @@ class WhatsAppOnboardingController extends Controller
                 'last_error' => $o->last_error, 'created_at' => $o->created_at,
             ]),
             'merchants' => $this->merchants(),
+            'numbers' => $this->numbers(),
+            'meta_events' => WaMetaEvent::withoutGlobalScope(MerchantScope::class)->latest('id')->limit(30)->get()
+                ->map(fn (WaMetaEvent $e) => $e->only(['id', 'merchant_id', 'wa_account_id', 'source', 'event', 'level', 'title', 'detail', 'resolved_at', 'created_at'])
+                    + ['merchant' => $e->merchant_id ? Merchant::withoutGlobalScopes()->whereKey($e->merchant_id)->value('company_name') : null]),
+            'meta_fields' => MetaStatus::FIELDS,
         ];
+    }
+
+    /** Every connected number (Embedded Signup and manual) with what Meta last said about it */
+    private function numbers(): array
+    {
+        $names = Merchant::withoutGlobalScopes()->pluck('company_name', 'id');
+        return WaAccount::withoutGlobalScope(MerchantScope::class)->whereIn('status', ['active', 'error'])->orderBy('id')->get()
+            ->map(function (WaAccount $a) use ($names) {
+                CheckMetaStatus::soon($a->id); // refreshed in the background when the last check is old
+                return [
+                    'id' => $a->id, 'merchant' => ['id' => $a->merchant_id, 'name' => $names[$a->merchant_id] ?? null],
+                    'display_phone_number' => $a->display_phone_number, 'verified_name' => $a->verified_name,
+                    'connection_type' => $a->connection_type, 'status' => $a->status, 'last_error' => $a->last_error,
+                    'last_webhook_at' => $a->last_webhook_at, 'meta' => MetaStatus::summary($a),
+                ];
+            })->all();
     }
 }

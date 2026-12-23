@@ -17,6 +17,7 @@ use App\Services\Intake\IntakeScheduler;
 use App\Jobs\DownloadWhatsAppMedia;
 use App\Services\BotTraining\ShadowMode;
 use App\Services\ChatData\ChatText;
+use App\Services\WhatsApp\MetaStatus;
 use App\Services\WhatsApp\EmbeddedSignup;
 use App\Services\WhatsApp\MetaPlatform;
 use App\Services\WhatsApp\PhoneNumber;
@@ -80,6 +81,11 @@ class WhatsAppWebhookController extends Controller
                     $ok === true ? $processed++ : ($ok === false ? $rejected++ : null);
                     continue;
                 }
+                if (in_array($field, MetaStatus::FIELDS, true)) {
+                    $ok = $this->metaNotice($raw, $signature, (string) ($entry['id'] ?? ''), $field, $value);
+                    $ok === true ? $processed++ : ($ok === false ? $rejected++ : null);
+                    continue;
+                }
                 if (!in_array($field, ['messages', 'smb_message_echoes', 'history', 'smb_app_state_sync'], true)) {
                     continue;
                 }
@@ -110,6 +116,7 @@ class WhatsAppWebhookController extends Controller
                 } catch (\Throwable $e) {
                     report($e);
                 }
+                \App\Jobs\CheckMetaStatus::soon($account->id); // Meta's view of the number, when the last check is old
             }
         }
 
@@ -127,25 +134,9 @@ class WhatsAppWebhookController extends Controller
      */
     private function accountUpdate(string $raw, string $signature, string $entryId, array $value): ?bool
     {
-        $secrets = array_filter([MetaPlatform::appSecret()]);
-        $wabaId = (string) ($value['waba_info']['waba_id'] ?? $entryId);
-        foreach (WaAccount::withoutGlobalScope(MerchantScope::class)->where('waba_id', $wabaId)->whereNotNull('app_secret')->get() as $account) {
-            $secrets[] = $account->app_secret;
-        }
-        if (!$secrets) {
-            Log::info('[WA WEBHOOK] account_update ignored: no app secret to check it', ['event' => $value['event'] ?? null]);
-            return null;
-        }
-        $valid = false;
-        foreach (array_unique($secrets) as $secret) {
-            if (hash_equals('sha256=' . hash_hmac('sha256', $raw, $secret), $signature)) {
-                $valid = true;
-                break;
-            }
-        }
-        if (!$valid) {
-            Log::warning('[WA WEBHOOK] account_update signature rejected', ['event' => $value['event'] ?? null]);
-            return false;
+        $valid = $this->platformSigned($raw, $signature, (string) ($value['waba_info']['waba_id'] ?? $entryId), 'account_update');
+        if ($valid !== true) {
+            return $valid;
         }
         try {
             app(EmbeddedSignup::class)->recordWebhook($entryId, $value);
@@ -153,6 +144,44 @@ class WhatsAppWebhookController extends Controller
             report($e); // Meta must still get its 200
         }
         return true;
+    }
+
+    /** Optional account notices: review decision, display-name decision, quality changes, Meta alerts (see MetaStatus) */
+    private function metaNotice(string $raw, string $signature, string $entryId, string $field, array $value): ?bool
+    {
+        $valid = $this->platformSigned($raw, $signature, $entryId, $field);
+        if ($valid !== true) {
+            return $valid;
+        }
+        try {
+            app(MetaStatus::class)->field($field, $entryId, $value);
+        } catch (\Throwable $e) {
+            report($e);
+        }
+        return true;
+    }
+
+    /**
+     * Account-level webhooks are signed with Hontal's app secret, or with the app secret of a
+     * manually connected account that uses this WABA. Null: no secret to check with (ignored).
+     */
+    private function platformSigned(string $raw, string $signature, string $wabaId, string $field): ?bool
+    {
+        $secrets = array_filter([MetaPlatform::appSecret()]);
+        foreach (WaAccount::withoutGlobalScope(MerchantScope::class)->where('waba_id', $wabaId)->whereNotNull('app_secret')->get() as $account) {
+            $secrets[] = $account->app_secret;
+        }
+        if (!$secrets) {
+            Log::info("[WA WEBHOOK] {$field} ignored: no app secret to check it");
+            return null;
+        }
+        foreach (array_unique($secrets) as $secret) {
+            if (hash_equals('sha256=' . hash_hmac('sha256', $raw, $secret), $signature)) {
+                return true;
+            }
+        }
+        Log::warning("[WA WEBHOOK] {$field} signature rejected");
+        return false;
     }
 
     /** Coexistence sync webhooks: chat history and the business app's contacts */
