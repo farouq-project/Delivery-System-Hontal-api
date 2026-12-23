@@ -104,7 +104,7 @@ Route::prefix('v1')->group(function () {
             Route::post('logout',          [AuthController::class, 'logout']);
             Route::get('me',               [AuthController::class, 'me']);
             Route::patch('me',             [AuthController::class, 'update']);
-            Route::post('change-password', [AuthController::class, 'changePassword']);
+            Route::post('change-password', [AuthController::class, 'changePassword'])->middleware('throttle:6,1'); // guessing the current password is slowed down
         });
     });
 
