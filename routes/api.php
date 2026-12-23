@@ -266,13 +266,28 @@ Route::prefix('v1')->group(function () {
         });
 
     // ─── CRM — customer buying habits (read-only) ───────────────────────
-    Route::middleware(['auth:sanctum', 'role:super_admin,merchant_owner,developer,merchant_ops'])
+    // Dispatchers (the shop's admins) too, where the owner switched follow-up & promo on (checked in the controller)
+    Route::middleware(['auth:sanctum', 'role:super_admin,merchant_owner,developer,merchant_ops,dispatcher'])
         ->prefix('crm')
         ->group(function () {
             Route::get('customer-habits', [CrmController::class, 'customerHabits']);
             Route::get('follow-ups',  [CrmController::class, 'followUps']);
             Route::post('follow-ups', [CrmController::class, 'markFollowUps']);
         });
+
+    // ─── Follow-up & promo from the admins' own WhatsApp (click-to-chat, see Outreach) ───
+    Route::middleware(['auth:sanctum', 'role:super_admin,merchant_owner,developer'])->prefix('whatsapp/outreach')->group(function () {
+        Route::get('/',                [\App\Http\Controllers\Api\V1\OutreachController::class, 'show']);
+        Route::put('/',                [\App\Http\Controllers\Api\V1\OutreachController::class, 'update']);
+        Route::post('promos',          [\App\Http\Controllers\Api\V1\OutreachController::class, 'savePromo']);
+        Route::put('promos/{promo}',   [\App\Http\Controllers\Api\V1\OutreachController::class, 'savePromo'])->whereNumber('promo');
+        Route::delete('promos/{promo}', [\App\Http\Controllers\Api\V1\OutreachController::class, 'deletePromo'])->whereNumber('promo');
+    });
+    Route::middleware(['auth:sanctum', 'role:super_admin,merchant_owner,developer,merchant_ops,dispatcher'])->prefix('crm/outreach')->group(function () {
+        Route::get('customers/{customer}',          [\App\Http\Controllers\Api\V1\OutreachController::class, 'options'])->whereNumber('customer');
+        Route::post('open',                          [\App\Http\Controllers\Api\V1\OutreachController::class, 'open'])->middleware('throttle:60,1');
+        Route::put('customers/{customer}/consent',  [\App\Http\Controllers\Api\V1\OutreachController::class, 'consent'])->whereNumber('customer');
+    });
 
     // ─── SALES SUMMARY & BILLING (the merchant's own; billing itself is owner-only inside the controller) ───
     Route::middleware(['auth:sanctum', 'role:super_admin,merchant_owner,dispatcher,developer,merchant_ops'])

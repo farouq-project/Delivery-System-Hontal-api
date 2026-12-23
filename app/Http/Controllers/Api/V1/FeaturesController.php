@@ -26,6 +26,8 @@ class FeaturesController extends Controller
             'chatbot_replies' => $merchantId ? $this->features->isEnabled($merchantId, \App\Services\Intake\ChatbotTexts::FEATURE) : false,
             // The customer import button: hidden unless Hontal turns it on for this merchant (onboarding)
             'customer_import' => $merchantId ? $this->features->isEnabled($merchantId, \App\Services\Billing\AgreementService::IMPORT_FEATURE) : false,
+            // Follow-up & promo buttons in CRM (the owner's switch on the WhatsApp page)
+            'wa_outreach' => $merchantId ? \App\Models\WaOutreachSetting::for((int) $merchantId)->enabled : false,
         ];
 
         if (in_array($user->role, ['super_admin', 'developer'])) {

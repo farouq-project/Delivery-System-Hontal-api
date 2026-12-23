@@ -80,12 +80,18 @@ class CrmController extends Controller
         return [$today, Cache::remember($key, self::CACHE_SECONDS, fn() => $this->habits->forMerchant($mid, $today))];
     }
 
-    /** Same rule as Business Intelligence: super_admin / developer may pick a merchant. */
+    /**
+     * Same rule as Business Intelligence: super_admin / developer may pick a merchant. A dispatcher
+     * uses CRM only where the owner switched follow-up & promo on (to send them from the list).
+     */
     private function merchantId(Request $request): ?int
     {
         $user = $request->user();
         if (in_array($user->role, ['super_admin', 'developer']) && $request->has('merchant_id')) {
             return (int) $request->query('merchant_id');
+        }
+        if ($user->role === 'dispatcher' && (!$user->merchant_id || !\App\Models\WaOutreachSetting::for((int) $user->merchant_id)->enabled)) {
+            abort(403, 'Not available for your role.');
         }
         return $user->merchant_id ? (int) $user->merchant_id : null;
     }

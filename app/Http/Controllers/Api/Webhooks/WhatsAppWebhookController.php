@@ -276,6 +276,7 @@ class WhatsAppWebhookController extends Controller
                 'last_inbound_at' => $at, 'last_message_at' => $at, 'unread_count' => $conversation->unread_count + 1,
             ]);
             $this->keepMedia($message, $mediaId);
+            $this->shadow(fn () => app(\App\Services\WhatsApp\Outreach::class)->reply($message)); // "stop", or YA to "boleh kirim info promo?"
             if (is_array($m['referral'] ?? null)) {
                 $this->shadow(fn () => app(\App\Services\WhatsApp\AdReferrals::class)->record($message, $m['referral'])); // a Click-to-WhatsApp ad
             }
@@ -438,6 +439,7 @@ class WhatsAppWebhookController extends Controller
             $conversation->update(['last_outbound_at' => $at, 'last_message_at' => $at]);
             $this->keepMedia($echo, $mediaId);
             $this->shadow(fn () => ShadowMode::linkReply($echo)); // the admin's real reply next to the bot's draft
+            $this->shadow(fn () => app(\App\Services\WhatsApp\Outreach::class)->echo($echo)); // a follow-up / promo opened in Hontal, sent from the app
             if ($phoneless) {
                 continue;
             }
