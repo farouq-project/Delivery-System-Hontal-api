@@ -433,11 +433,13 @@ Route::prefix('v1')->group(function () {
             Route::post('kb',                        [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'saveEntry']);
             Route::put('kb/{entry}',                [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'saveEntry'])->whereNumber('entry');
             Route::post('kb/{entry}/{action}',     [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'entryAction'])->whereNumber('entry')->whereIn('action', ['approve', 'reject', 'archive']);
+            Route::post('kb-bulk',                   [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'bulkEntries']);
             Route::get('kb-versions/{key}',         [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'versions']);
             Route::put('style',                      [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'saveStyle']);
             Route::post('style/{style}/approve',    [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'approveStyle'])->whereNumber('style');
             Route::post('examples',                  [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'saveExample']);
             Route::post('examples/{example}/{action}', [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'exampleAction'])->whereNumber('example')->whereIn('action', ['approve', 'reject', 'archive']);
+            Route::post('examples-bulk',             [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'bulkExamples']);
             Route::post('eval-sets',                 [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'createEvalSet']);
             Route::post('eval-sets/{set}/run',      [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'runEval'])->whereNumber('set')->middleware('throttle:4,1');
             Route::get('eval-runs/{run}',           [\App\Http\Controllers\Api\V1\Admin\BotTrainingController::class, 'evalRun'])->whereNumber('run');

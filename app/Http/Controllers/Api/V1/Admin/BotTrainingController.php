@@ -35,6 +35,9 @@ use RuntimeException;
  */
 class BotTrainingController extends Controller
 {
+    /** Labels the AI gave with less confidence than this are listed as "uncertain" */
+    private const UNCERTAIN_BELOW = 0.7;
+
     public function __construct(private readonly KnowledgeBase $kb) {}
 
     public function show(Merchant $merchant): JsonResponse
@@ -62,6 +65,11 @@ class BotTrainingController extends Controller
         $q = BotLabel::where('merchant_id', $merchant->id)->orderByDesc('id');
         if ($intent = $request->query('intent')) {
             $intent === 'none' ? $q->whereNull('intent') : $q->where('intent', $intent);
+        }
+        if ($request->boolean('uncertain')) {
+            // Worth a look: what the AI labelled with low confidence (an admin's correction is never "uncertain")
+            $q->where(fn ($w) => $w->whereNull('labeled_by')->orWhere('labeled_by', '!=', 'admin'))
+              ->where(fn ($w) => $w->whereNull('confidence')->orWhere('confidence', '<', self::UNCERTAIN_BELOW));
         }
         return response()->json(['data' => $q->limit(200)->get(['id', 'source', 'customer_text', 'reply_text', 'reply_role', 'reply_seconds', 'led_to_order',
             'intent', 'confidence', 'labeled_by', 'held_out', 'sent_at'])]);
@@ -105,6 +113,61 @@ class BotTrainingController extends Controller
             'reject' => $this->kb->setEntryStatus($entry, 'rejected'),
             'archive' => $this->kb->setEntryStatus($entry, 'archived'),
         }, $merchant, false);
+    }
+
+    /**
+     * Several knowledge-base entries at once. Approving takes drafts only and never an answer with a
+     * price in it: those are approved one by one, after the price is taken out (the bot takes prices
+     * from the catalogue).
+     */
+    public function bulkEntries(Request $request, Merchant $merchant): JsonResponse
+    {
+        $data = $request->validate(['ids' => 'required|array|min:1|max:500', 'ids.*' => 'integer', 'action' => ['required', Rule::in(['approve', 'reject', 'archive'])]]);
+        $done = 0;
+        $skipped = ['price' => 0, 'not_draft' => 0];
+        foreach (BotKbEntry::where('merchant_id', $merchant->id)->whereIn('id', $data['ids'])->orderBy('id')->get() as $entry) {
+            if ($data['action'] === 'approve') {
+                if ($entry->status !== 'draft') {
+                    $skipped['not_draft']++;
+                    continue;
+                }
+                if ($entry->price_warning) {
+                    $skipped['price']++;
+                    continue;
+                }
+                $this->kb->approveEntry($entry, $request->user());
+            } else {
+                $this->kb->setEntryStatus($entry, $data['action'] === 'reject' ? 'rejected' : 'archived');
+            }
+            $done++;
+        }
+        return response()->json(['data' => $this->overview($merchant), 'result' => ['done' => $done, 'skipped' => $skipped]]);
+    }
+
+    /** Several example conversations at once; approving stops at the limit of approved examples */
+    public function bulkExamples(Request $request, Merchant $merchant): JsonResponse
+    {
+        $data = $request->validate(['ids' => 'required|array|min:1|max:500', 'ids.*' => 'integer', 'action' => ['required', Rule::in(['approve', 'reject', 'archive'])]]);
+        $done = 0;
+        $skipped = ['full' => 0, 'not_draft' => 0];
+        foreach (BotExample::where('merchant_id', $merchant->id)->whereIn('id', $data['ids'])->orderBy('id')->get() as $example) {
+            if ($data['action'] === 'approve') {
+                if ($example->status !== 'draft') {
+                    $skipped['not_draft']++;
+                    continue;
+                }
+                try {
+                    $this->kb->approveExample($example, $request->user());
+                } catch (RuntimeException) {
+                    $skipped['full']++; // the limit of approved examples is reached
+                    continue;
+                }
+            } else {
+                $example->update(['status' => $data['action'] === 'reject' ? 'rejected' : 'archived']);
+            }
+            $done++;
+        }
+        return response()->json(['data' => $this->overview($merchant), 'result' => ['done' => $done, 'skipped' => $skipped]]);
     }
 
     public function versions(Merchant $merchant, string $key): JsonResponse

@@ -91,6 +91,50 @@ class BotTrainingTest extends TestCase
         return "/api/v1/admin/bot-training/merchants/{$m->id}" . ($path ? "/{$path}" : '');
     }
 
+    public function test_bulk_review_approves_safe_drafts_and_keeps_prices_for_one_by_one_review(): void
+    {
+        [$merchant] = $this->shop();
+        $admin = $this->admin();
+        $entry = fn (string $answer, string $status = 'draft', string $key = '') => BotKbEntry::create(['merchant_id' => $merchant->id,
+            'entry_key' => $key ?: uniqid('k', true), 'version' => 1, 'intent' => 'delivery', 'questions' => ['bisa kirim?'], 'answer' => $answer,
+            'status' => $status, 'source' => 'ai', 'price_warning' => KnowledgeBase::hasPrice($answer)]);
+        $a = $entry('Bisa kak, dikirim jam 8-17.');
+        $b = $entry('Bisa kak, ongkir Rp 5.000.');          // a price: never approved in bulk
+        $c = $entry('Sudah aktif', 'active');
+        $d = $entry('Jam buka 07.00 kak');
+        $other = Merchant::factory()->create();
+        $stranger = BotKbEntry::create(['merchant_id' => $other->id, 'entry_key' => 'x', 'version' => 1, 'questions' => ['x'], 'answer' => 'x',
+            'status' => 'draft', 'source' => 'ai', 'price_warning' => false]);
+
+        $this->actingAs($admin)->postJson($this->url($merchant, 'kb-bulk'), ['ids' => [$a->id, $b->id, $c->id, $d->id, $stranger->id], 'action' => 'approve'])
+            ->assertOk()->assertJsonPath('result.done', 2)->assertJsonPath('result.skipped.price', 1)->assertJsonPath('result.skipped.not_draft', 1);
+        $this->assertSame(['active', 'draft', 'active', 'active'], [$a->fresh()->status, $b->fresh()->status, $c->fresh()->status, $d->fresh()->status]);
+        $this->assertSame('draft', $stranger->fresh()->status); // another merchant's entry is never touched
+
+        $this->actingAs($admin)->postJson($this->url($merchant, 'kb-bulk'), ['ids' => [$a->id, $b->id], 'action' => 'archive'])->assertOk()->assertJsonPath('result.done', 2);
+        $this->assertSame(['archived', 'archived'], [$a->fresh()->status, $b->fresh()->status]);
+
+        // Examples: approving stops at the limit
+        $examples = collect(range(1, 3))->map(fn ($i) => BotExample::create(['merchant_id' => $merchant->id, 'title' => "Contoh {$i}",
+            'turns' => [['role' => 'customer', 'text' => 'halo'], ['role' => 'business', 'text' => 'halo kak']], 'status' => 'draft', 'source' => 'ai']));
+        foreach (range(1, KnowledgeBase::MAX_EXAMPLES - 1) as $i) {
+            BotExample::create(['merchant_id' => $merchant->id, 'turns' => [['role' => 'customer', 'text' => 'x'], ['role' => 'business', 'text' => 'y']], 'status' => 'active', 'source' => 'manual']);
+        }
+        $this->actingAs($admin)->postJson($this->url($merchant, 'examples-bulk'), ['ids' => $examples->pluck('id')->all(), 'action' => 'approve'])
+            ->assertOk()->assertJsonPath('result.done', 1)->assertJsonPath('result.skipped.full', 2);
+        $this->assertSame(KnowledgeBase::MAX_EXAMPLES, BotExample::where('merchant_id', $merchant->id)->where('status', 'active')->count());
+        $this->actingAs($admin)->postJson($this->url($merchant, 'examples-bulk'), ['ids' => $examples->pluck('id')->all(), 'action' => 'reject'])->assertOk();
+
+        // Only the labels the AI was unsure about
+        BotLabel::insert([
+            ['merchant_id' => $merchant->id, 'exchange_key' => 'l1', 'source' => 'live', 'customer_text' => 'sure', 'intent' => 'order', 'confidence' => 0.95, 'labeled_by' => 'ai', 'held_out' => false, 'created_at' => now(), 'updated_at' => now()],
+            ['merchant_id' => $merchant->id, 'exchange_key' => 'l2', 'source' => 'live', 'customer_text' => 'unsure', 'intent' => 'order', 'confidence' => 0.4, 'labeled_by' => 'ai', 'held_out' => false, 'created_at' => now(), 'updated_at' => now()],
+            ['merchant_id' => $merchant->id, 'exchange_key' => 'l3', 'source' => 'live', 'customer_text' => 'fixed', 'intent' => 'price', 'confidence' => 0.3, 'labeled_by' => 'admin', 'held_out' => false, 'created_at' => now(), 'updated_at' => now()],
+        ]);
+        $this->assertSame(['unsure'], collect($this->actingAs($admin)->getJson($this->url($merchant, 'labels?uncertain=1'))->assertOk()->json('data'))->pluck('customer_text')->all());
+        $this->assertCount(3, $this->actingAs($admin)->getJson($this->url($merchant, 'labels'))->json('data'));
+    }
+
     public function test_analysis_needs_consent_labels_anonymized_text_and_reports_patterns(): void
     {
         [$merchant] = $this->shop('1111', false);
