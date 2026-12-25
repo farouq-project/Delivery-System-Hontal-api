@@ -4,7 +4,10 @@ namespace App\Services\Billing;
 
 use App\Models\DeliveryOrder;
 use App\Models\MerchantAgreement;
+use App\Models\Route;
+use App\Models\RouteStop;
 use App\Models\User;
+use App\Services\OrderService;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -14,6 +17,10 @@ use Illuminate\Validation\ValidationException;
  * 5% on every delivery order. Every order before pricing v2, and every chat order, starts as delivery. Merchants on the
  * new rule choose it in POS (no preselection); an admin can change it. Every choice and change is logged
  * (order_fulfilment_changes) with who and when, and an order that is in an issued or paid invoice is locked.
+ *
+ * A store pickup is never routed, assigned to a driver or shown in the driver app, and gets no WhatsApp delivery
+ * message. An unfinished order that already has a driver and is changed to pickup leaves the route: its stop is
+ * removed, the driver's later stops move up, and the order goes back to pending without a driver.
  */
 class OrderFulfilment
 {
@@ -46,6 +53,16 @@ class OrderFulfilment
         self::log($order, null, $order->fulfilment ?? DeliveryOrder::FULFILMENT_DELIVERY, 'pos', $user);
     }
 
+    public function __construct(private readonly OrderService $orders) {}
+
+    /** Refuses to route or assign a store pickup */
+    public static function assertDeliverable(DeliveryOrder $order): void
+    {
+        if ($order->fulfilment === DeliveryOrder::FULFILMENT_PICKUP) {
+            throw ValidationException::withMessages(['order' => "Order {$order->order_number} is picked up at the store; it is not assigned to a driver."]);
+        }
+    }
+
     public function change(DeliveryOrder $order, string $to, User $user): DeliveryOrder
     {
         if (!in_array($to, self::VALUES, true)) {
@@ -64,10 +81,40 @@ class OrderFulfilment
             if ($from !== $to) {
                 $order->forceFill(['fulfilment' => $to])->save();
                 self::log($order, $from, $to, 'admin', $user);
+                if ($to === DeliveryOrder::FULFILMENT_PICKUP) {
+                    $this->leaveRoute($order, $user);
+                }
             }
 
-            return $order;
+            return $order->fresh();
         });
+    }
+
+    /** An unfinished order with a driver leaves the route; the driver's later stops move up one place */
+    private function leaveRoute(DeliveryOrder $order, User $user): void
+    {
+        if (!in_array($order->status, ['pending', 'assigned', 'in_progress'], true)) {
+            return; // delivered, failed or cancelled: the route is history
+        }
+        $stop = RouteStop::where('order_id', $order->id)->first();
+        if ($stop) {
+            $assignmentId = $stop->route_assignment_id;
+            $stop->delete();
+            Route::whereKey($stop->route_id)->where('total_stops', '>', 0)->decrement('total_stops');
+            // one stop at a time, lowest first, so the unique stop number never collides
+            RouteStop::where('route_assignment_id', $assignmentId)->where('stop_sequence', '>', $stop->stop_sequence)
+                ->orderBy('stop_sequence')->get(['id', 'order_id', 'stop_sequence'])
+                ->each(function (RouteStop $s) {
+                    RouteStop::whereKey($s->id)->update(['stop_sequence' => $s->stop_sequence - 1]);
+                    DeliveryOrder::withoutGlobalScopes()->whereKey($s->order_id)->update(['route_sequence' => $s->stop_sequence - 1]);
+                });
+        }
+        if ($stop || $order->driver_id !== null || $order->status !== 'pending') {
+            $this->orders->transition($order, 'pending', $user, [
+                'driver_id' => null,
+                'notes'     => 'Picked up at the store: removed from the driver\'s route',
+            ]);
+        }
     }
 
     /** @return list<array{from: ?string, to: string, source: string, user: ?string, at: string}> newest first */

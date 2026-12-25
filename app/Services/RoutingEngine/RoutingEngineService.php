@@ -59,6 +59,7 @@ class RoutingEngineService
         $pendingOrders = DeliveryOrder::with('customer')
             ->where('merchant_id', $merchant->id)
             ->where('status', 'pending')
+            ->where('fulfilment', DeliveryOrder::FULFILMENT_DELIVERY) // store pickups are never routed
             ->whereNull('driver_id')
             ->where(function ($q) use ($routeDate) {
                 $q->where('requested_delivery_date', $routeDate)
@@ -307,6 +308,7 @@ class RoutingEngineService
             ->whereIn('id', $newOrderIds)
             ->where('merchant_id', $merchant->id)
             ->where('status', 'pending')
+            ->where('fulfilment', DeliveryOrder::FULFILMENT_DELIVERY)
             ->get();
 
         $algorithm = $settings->routing_algorithm ?? 'balanced';

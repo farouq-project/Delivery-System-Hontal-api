@@ -61,6 +61,9 @@ class PosTransactionService
     /**
      * @return array{transaction: PosTransaction, warnings: array<int, array<string, mixed>>}
      */
+    /** Stored as the address of a store pickup entered without one (the column is required) */
+    public const PICKUP_ADDRESS = 'Ambil di toko';
+
     public function create(User $user, array $data): array
     {
         $merchantId = $user->merchant_id;
@@ -294,7 +297,8 @@ class PosTransactionService
         if (empty($customerName)) {
             throw ValidationException::withMessages(['customer_name' => ['Customer name is required.']]);
         }
-        if (empty($data['delivery_address'])) {
+        $pickup = ($data['fulfilment'] ?? null) === DeliveryOrder::FULFILMENT_PICKUP;
+        if (empty($data['delivery_address']) && !$pickup) {
             throw ValidationException::withMessages(['delivery_address' => ['Delivery address is required.']]);
         }
 
@@ -315,7 +319,7 @@ class PosTransactionService
             'customer_id'              => $customerId,
             'customer_name'            => $customerName,
             'customer_phone'           => $customerPhone,
-            'delivery_address'         => $data['delivery_address'],
+            'delivery_address'         => ($data['delivery_address'] ?? null) ?: self::PICKUP_ADDRESS, // a pickup without an address
             'delivery_latitude'        => $lat,
             'delivery_longitude'       => $lng,
             'delivery_notes'           => $data['delivery_notes'] ?? null,
@@ -332,7 +336,7 @@ class PosTransactionService
             return $this->prepareKirim($merchantId, $data, $prepared);
         }
 
-        if (($lat === null || $lng === null) && !empty($prepared['delivery_address'])) {
+        if (($lat === null || $lng === null) && !empty($prepared['delivery_address']) && !$pickup) {
             $geo = $this->geocoder->geocode($prepared['delivery_address']);
             if ($geo) {
                 $prepared['delivery_latitude']  = $geo['latitude'];

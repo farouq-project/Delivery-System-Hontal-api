@@ -22,7 +22,10 @@ use Illuminate\Support\Facades\DB;
  */
 class BillingController extends Controller
 {
-    /** A merchant whose delivery orders are worth more than this in a month: Hontal talks about a scheme that fits */
+    /**
+     * An agreement on every delivery order whose month is worth more than this (the 5% basis: net products after
+     * discount, without delivery fees): Hontal talks with the client about a scheme that fits
+     */
     public const LARGE_ACCOUNT_VALUE = 20000000;
 
     public function __construct(
@@ -38,7 +41,6 @@ class BillingController extends Controller
         [$first, $last] = CommissionCalculator::monthBounds($period);
         $orders = DB::table('delivery_orders')->whereNull('deleted_at')->whereBetween('requested_delivery_date', [$first, $last])
             ->groupBy('merchant_id')->selectRaw('merchant_id, COUNT(*) n')->pluck('n', 'merchant_id');
-        $deliveryValues = self::deliveryValues($first, $last);
         $agreements = MerchantAgreement::withoutGlobalScopes()->whereIn('status', ['active', 'ended', 'terminated'])
             ->where('starts_on', '<=', $last)->where(fn ($q) => $q->whereNull('ends_on')->orWhere('ends_on', '>=', $first))
             ->orderBy('starts_on')->get()->groupBy('merchant_id');
@@ -46,13 +48,12 @@ class BillingController extends Controller
             ->where('type', '!=', BillingInvoice::TYPE_SETUP)->get()->keyBy('agreement_id');
 
         $rows = Merchant::withoutGlobalScopes()->orderBy('company_name')->get(['id', 'company_name', 'merchant_type'])
-            ->map(function ($m) use ($orders, $deliveryValues, $agreements, $invoices, $period) {
+            ->map(function ($m) use ($orders, $agreements, $invoices, $period) {
                 $agreement = ($agreements[$m->id] ?? collect())->last(); // the latest that covers the month
-                $deliveryValue = round((float) ($deliveryValues[$m->id] ?? 0), 2);
                 $row = ['merchant_id' => $m->id, 'merchant_name' => $m->company_name, 'merchant_type' => $m->merchant_type,
                     'orders' => (int) ($orders[$m->id] ?? 0), 'model' => $agreement?->model, 'agreement_id' => $agreement?->id,
                     'commission_basis' => $agreement?->isRevenueShare() ? $agreement->commission_basis : null,
-                    'delivery_value' => $deliveryValue, 'large_account' => $deliveryValue > self::LARGE_ACCOUNT_VALUE,
+                    'delivery_value' => null, 'large_account' => false,
                     'eligible_amount' => null, 'amount_due' => null, 'invoice' => null, 'estimate' => false];
                 if (!$agreement) {
                     return $row;
@@ -67,6 +68,10 @@ class BillingController extends Controller
                     $row['eligible_amount'] = $agreement->isRevenueShare() ? $calc['eligible_amount'] : null;
                     $row['amount_due'] = $calc['amount_due'];
                     $row['estimate'] = true;
+                }
+                if ($agreement->isAllDelivery()) {
+                    $row['delivery_value'] = $row['eligible_amount'];
+                    $row['large_account'] = $row['eligible_amount'] > self::LARGE_ACCOUNT_VALUE;
                 }
 
                 return $row;
@@ -100,14 +105,16 @@ class BillingController extends Controller
         $importEvents = DB::table('merchant_admin_events as e')->leftJoin('users as u', 'u.id', '=', 'e.user_id')
             ->where('e.merchant_id', $m->id)->where('e.setting', AgreementService::IMPORT_FEATURE)->orderByDesc('e.id')->limit(20)
             ->get(['e.old_value', 'e.new_value', 'e.reason', 'e.created_at', 'u.name as user']);
-        [$first, $last] = CommissionCalculator::monthBounds($period);
-        $deliveryValue = round((float) (self::deliveryValues($first, $last, $m->id)[$m->id] ?? 0), 2);
+        // The large-account figure: the 5% basis of the month's agreements on every delivery order (frozen once invoiced)
+        $allDelivery = $month->where('commission_basis', MerchantAgreement::BASIS_ALL_DELIVERY);
+        $deliveryValue = $allDelivery->isEmpty() ? null
+            : round($allDelivery->sum(fn ($e) => $e['invoice'] ? $e['invoice']['eligible_amount'] : $e['calculation']['eligible_amount']), 2);
 
         return response()->json(['data' => [
             'merchant'   => $m,
             'period'     => $period,
             'delivery_value' => $deliveryValue,
-            'large_account'  => $deliveryValue > self::LARGE_ACCOUNT_VALUE,
+            'large_account'  => $deliveryValue !== null && $deliveryValue > self::LARGE_ACCOUNT_VALUE,
             'large_account_value' => self::LARGE_ACCOUNT_VALUE,
             'customer_import' => [
                 'enabled' => $this->features->isEnabled($m->id, AgreementService::IMPORT_FEATURE),
@@ -276,19 +283,6 @@ class BillingController extends Controller
             'reference'          => 'nullable|string|max:120',
             'notes'              => 'nullable|string|max:2000',
         ]);
-    }
-
-    /**
-     * Each merchant's delivered delivery orders in a month by value (order value, delivery date in the month; Hontal Kirim
-     * and store pickups left out): the figure behind the large-account flag
-     */
-    private static function deliveryValues(string $first, string $last, ?int $merchantId = null)
-    {
-        return DB::table('delivery_orders')->whereNull('deleted_at')->whereBetween('requested_delivery_date', [$first, $last])
-            ->when($merchantId, fn ($q) => $q->where('merchant_id', $merchantId))
-            ->where('status', 'delivered')->where('fulfilment', 'delivery')
-            ->where(fn ($q) => $q->whereNull('delivery_type')->orWhere('delivery_type', '!=', 'hontal_kirim'))
-            ->groupBy('merchant_id')->selectRaw('merchant_id, SUM(order_value) v')->pluck('v', 'merchant_id');
     }
 
     private function period(Request $request): string

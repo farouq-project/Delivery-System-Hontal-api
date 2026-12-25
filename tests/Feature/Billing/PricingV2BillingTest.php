@@ -300,17 +300,36 @@ class PricingV2BillingTest extends TestCase
         $this->assertSame('delivery', $order->fresh()->fulfilment);
     }
 
-    public function test_hontal_sees_a_flag_when_a_clients_monthly_delivery_orders_pass_rp20_juta(): void
+    public function test_hontal_sees_a_flag_when_the_5_percent_basis_of_an_every_delivery_order_agreement_passes_rp20_juta(): void
     {
-        $big = $this->customer();
-        $this->order($big, '2027-01-10', 20000001);
-        $small = Merchant::factory()->create(['company_name' => 'Toko Kecil']);
-        $s = $this->customer(m: $small);
-        $this->order($s, '2027-01-10', 19999999);
-        $this->order($s, '2027-01-11', 5000000, set: ['fulfilment' => 'pickup']);      // pickups are not delivery orders
-        $this->order($s, '2027-01-12', 5000000, set: ['delivery_type' => 'hontal_kirim']);
+        // On the 5% basis: 21.000.000 products - 500.000 discount = 20.500.000 (the 1.000.000 delivery fee does not count)
+        $this->agreement();
+        $big = $this->order($this->customer(), '2027-01-10', 21500000);
+        DB::table('pos_transactions')->insert(['ulid' => (string) Str::ulid(), 'merchant_id' => $this->shop->id, 'transaction_number' => 'POS-9', 'type' => 'delivery',
+            'delivery_order_id' => $big->id, 'subtotal' => 21000000, 'discount' => 500000, 'delivery_fee' => 1000000, 'total' => 21500000, 'created_at' => now(), 'updated_at' => now()]);
+
+        // Order value 20.000.500 with a 1.000.000 delivery fee: 19.000.500 on the 5% basis, and pickups / Kirim never count
+        $near = Merchant::factory()->create(['company_name' => 'Toko Hampir']);
+        $this->agreement(m: $near);
+        $n = $this->customer(m: $near);
+        $o = $this->order($n, '2027-01-10', 20000500);
+        DB::table('pos_transactions')->insert(['ulid' => (string) Str::ulid(), 'merchant_id' => $near->id, 'transaction_number' => 'POS-10', 'type' => 'delivery',
+            'delivery_order_id' => $o->id, 'subtotal' => 19000500, 'discount' => 0, 'delivery_fee' => 1000000, 'total' => 20000500, 'created_at' => now(), 'updated_at' => now()]);
+        $this->order($n, '2027-01-11', 5000000, set: ['fulfilment' => 'pickup']);
+        $this->order($n, '2027-01-12', 5000000, set: ['delivery_type' => 'hontal_kirim']);
+
+        // The old rule and no agreement: never flagged, however large
+        $old = Merchant::factory()->create(['company_name' => 'Toko Aturan Lama']);
+        $this->agreement(['commission_basis' => 'new_customers'], $old);
+        $this->order($this->customer('2027-01-05 09:00:00', $old), '2027-01-10', 50000000);
+        $none = Merchant::factory()->create(['company_name' => 'Toko Tanpa Perjanjian']);
+        $this->order($this->customer(m: $none), '2027-01-10', 50000000);
+
         $rows = collect($this->actingAs($this->admin)->getJson('/api/v1/admin/billing/overview?month=2027-01')->assertOk()->json('data.merchants'))->keyBy('merchant_id');
-        $this->assertSame([true, false, 19999999.0], [$rows[$this->shop->id]['large_account'], $rows[$small->id]['large_account'], (float) $rows[$small->id]['delivery_value']]);
+        $this->assertSame([true, 20500000.0], [$rows[$this->shop->id]['large_account'], (float) $rows[$this->shop->id]['delivery_value']]);
+        $this->assertSame([false, 19000500.0], [$rows[$near->id]['large_account'], (float) $rows[$near->id]['delivery_value']]);
+        $this->assertSame([false, null, false, null], [$rows[$old->id]['large_account'], $rows[$old->id]['delivery_value'], $rows[$none->id]['large_account'], $rows[$none->id]['delivery_value']]);
         $this->actingAs($this->admin)->getJson("/api/v1/admin/billing/merchants/{$this->shop->id}?month=2027-01")->assertJsonPath('data.large_account', true);
+        $this->actingAs($this->admin)->getJson("/api/v1/admin/billing/merchants/{$old->id}?month=2027-01")->assertJsonPath('data.large_account', false)->assertJsonPath('data.delivery_value', null);
     }
 }

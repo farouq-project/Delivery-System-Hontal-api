@@ -19,7 +19,7 @@ use Illuminate\Database\UniqueConstraintViolationException;
  * (one per order and event) and queues the send.
  *
  * Nothing is sent or logged unless the merchant has WhatsApp on, the event switched on,
- * a connected number and a template for the event. Kirim (Hontal-delivered) orders are skipped.
+ * a connected number and a template for the event. Kirim (Hontal-delivered) orders and store pickups are skipped.
  */
 class OrderNotifier
 {
@@ -46,7 +46,8 @@ class OrderNotifier
         $merchantId = (int) $order->merchant_id;
         $account = WaAccount::activeFor($merchantId);
         $template = WaTemplate::forEvent($merchantId, $event);
-        if ($order->delivery_type === 'hontal_kirim' || !TenantWaSetting::forMerchant($merchantId)->allows($event) || !$account || !$template) {
+        if ($order->delivery_type === 'hontal_kirim' || $order->fulfilment === DeliveryOrder::FULFILMENT_PICKUP
+            || !TenantWaSetting::forMerchant($merchantId)->allows($event) || !$account || !$template) {
             return null;
         }
         return $this->record([
@@ -58,7 +59,7 @@ class OrderNotifier
 
     public function notify(DeliveryOrder $order, string $event, array $extra = []): ?WaMessage
     {
-        if ($order->delivery_type === 'hontal_kirim') {
+        if ($order->delivery_type === 'hontal_kirim' || $order->fulfilment === DeliveryOrder::FULFILMENT_PICKUP) {
             return null;
         }
         $merchantId = (int) $order->merchant_id;

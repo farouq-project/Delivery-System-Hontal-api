@@ -18,6 +18,7 @@ use App\Models\RouteStop;
 use App\Models\MerchantSubscription;
 use App\Models\Scopes\MerchantScope;
 use App\Services\Geocoding\GoogleGeocodingService;
+use App\Services\Billing\OrderFulfilment;
 use App\Services\OrderService;
 use App\Services\Orders\OrderLines;
 use App\Services\Reports\KlotterReport;
@@ -49,6 +50,7 @@ class OrderController extends Controller
             ->when($request->date_to,        fn($q, $d) => $q->where('requested_delivery_date', '<=', $d))
             ->when($request->created_date,   fn($q, $d) => $q->whereDate('order_created_at', $d))
             ->when($request->payment_method, fn($q, $m) => $q->where('payment_method', $m))
+            ->when(in_array($request->fulfilment, ['delivery', 'pickup'], true), fn($q) => $q->where('fulfilment', $request->fulfilment))
             ->when($request->search, fn($q, $s) => $q->where(function($q) use ($s) {
                 $q->where('customer_name', 'like', "%{$s}%")
                   ->orWhere('order_number', 'like', "%{$s}%")
@@ -510,6 +512,7 @@ class OrderController extends Controller
         $orders = DeliveryOrder::where('merchant_id', $merchantId)
             ->whereIn('id', $request->order_ids)
             ->get();
+        $orders->each(fn ($o) => OrderFulfilment::assertDeliverable($o)); // all or nothing: no store pickup
 
         foreach ($orders as $order) {
             $this->assignDriver($order, $driver->id, $request->user());
@@ -681,6 +684,7 @@ class OrderController extends Controller
 
     private function assignDriver(DeliveryOrder $order, int $driverId, $user): void
     {
+        OrderFulfilment::assertDeliverable($order);
         $existingStop = RouteStop::where('order_id', $order->id)->first();
         if ($existingStop) {
             $route = $existingStop->route;

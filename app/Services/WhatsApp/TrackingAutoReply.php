@@ -93,6 +93,7 @@ class TrackingAutoReply
             ->where('merchant_id', $merchantId)
             ->whereIn('status', ['assigned', 'in_progress'])
             ->where('delivery_type', '<>', 'hontal_kirim')
+            ->where('fulfilment', DeliveryOrder::FULFILMENT_DELIVERY)
             ->whereNotNull('customer_phone')
             ->get()
             ->filter(fn (DeliveryOrder $o) => PhoneNumber::toWaId($o->customer_phone) === $waId)

@@ -49,6 +49,7 @@ class ArrivalWatcher
             ->whereDate('r.route_date', today())
             ->whereIn('o.status', ['assigned', 'in_progress'])
             ->where('o.delivery_type', '<>', 'hontal_kirim')
+            ->where('o.fulfilment', 'delivery')
             ->whereNull('o.deleted_at')
             ->orderBy('rs.stop_sequence')
             ->first(['o.id', 'o.delivery_latitude', 'o.delivery_longitude']);

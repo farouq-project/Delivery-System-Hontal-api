@@ -11,6 +11,7 @@ use App\Models\Route;
 use App\Models\RouteAssignment;
 use App\Models\RouteSequenceChange;
 use App\Models\RouteStop;
+use App\Services\Billing\OrderFulfilment;
 use App\Services\OrderService;
 use App\Services\RoutingEngine\AssignmentOptimizer;
 use App\Services\RoutingEngine\RouteChangedException;
@@ -164,6 +165,7 @@ class RouteController extends Controller
         $existingOrderIds = RouteStop::where('route_id', $route->id)->pluck('order_id')->toArray();
         $autoNewOrders    = DeliveryOrder::where('merchant_id', $merchant->id)
             ->where('status', 'pending')
+            ->where('fulfilment', DeliveryOrder::FULFILMENT_DELIVERY)
             ->whereNotNull('delivery_latitude')
             ->whereNotIn('id', $existingOrderIds)
             ->pluck('id')
@@ -395,6 +397,7 @@ class RouteController extends Controller
         $orders = DeliveryOrder::where('merchant_id', $merchantId)->whereIn('id', $request->order_ids)->get();
 
         $orders = $orders->sortBy(fn($o) => $o->route_sequence ?? PHP_INT_MAX)->values();
+        $orders->each(fn ($o) => OrderFulfilment::assertDeliverable($o)); // all or nothing: no store pickup
 
         $route = null;
         foreach ($orders as $order) {
@@ -406,6 +409,7 @@ class RouteController extends Controller
 
     private function assignOrderToDriver(Request $request, DeliveryOrder $order, Driver $driver): Route
     {
+        OrderFulfilment::assertDeliverable($order);
         $routeDate = $order->requested_delivery_date ?? now()->format('Y-m-d');
 
         $route = Route::firstOrCreate(

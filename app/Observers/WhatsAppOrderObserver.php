@@ -24,7 +24,8 @@ class WhatsAppOrderObserver
 
     public function updated(DeliveryOrder $order): void
     {
-        if (!$order->wasChanged('status') || !isset(self::EVENTS[$order->status]) || $order->delivery_type === 'hontal_kirim') {
+        if (!$order->wasChanged('status') || !isset(self::EVENTS[$order->status]) || $order->delivery_type === 'hontal_kirim'
+            || $order->fulfilment === DeliveryOrder::FULFILMENT_PICKUP) { // a store pickup gets no delivery messages
             return;
         }
         $orderId    = $order->id;
