@@ -16,6 +16,7 @@ use App\Models\Product;
 use App\Models\ProductUnit;
 use App\Models\Scopes\MerchantScope;
 use App\Models\User;
+use App\Services\Billing\OrderFulfilment;
 use App\Services\Geocoding\GoogleGeocodingService;
 use App\Services\KirimBatchService;
 use App\Services\KirimCreditService;
@@ -91,6 +92,12 @@ class PosTransactionService
                 $order = $delivery['delivery_type'] === 'hontal_kirim'
                     ? $this->createKirimOrder($user, $delivery, $lines, $total, $data['payment_method'])
                     : $this->createSistemOrder($user, $delivery, $lines, $total, $data['payment_method'], $cashierName);
+                if ($delivery['fulfilment'] !== null) {
+                    if ($delivery['fulfilment'] !== DeliveryOrder::FULFILMENT_DELIVERY) {
+                        $order->forceFill(['fulfilment' => $delivery['fulfilment']])->save();
+                    }
+                    OrderFulfilment::recordChoice($order, $user);
+                }
             }
 
             $transaction = PosTransaction::create([
@@ -294,6 +301,15 @@ class PosTransactionService
         $lat = $data['delivery_latitude'] ?? null;
         $lng = $data['delivery_longitude'] ?? null;
 
+        // Pricing v2: a merchant on the new rule must say whether the order is delivered or picked up (nothing preselected)
+        $fulfilment = $data['fulfilment'] ?? null;
+        if ($fulfilment === null && OrderFulfilment::requiresChoice($merchantId)) {
+            throw ValidationException::withMessages(['fulfilment' => ['Choose: delivered or picked up at the store.']]);
+        }
+        if ($fulfilment === DeliveryOrder::FULFILMENT_PICKUP && $type === 'hontal_kirim') {
+            throw ValidationException::withMessages(['fulfilment' => ['A Hontal Kirim order is always delivered.']]);
+        }
+
         $prepared = [
             'delivery_type'            => $type,
             'customer_id'              => $customerId,
@@ -306,6 +322,7 @@ class PosTransactionService
             'requested_delivery_date'  => $data['requested_delivery_date'] ?? null,
             'requested_delivery_start' => $data['requested_delivery_start'] ?? null,
             'requested_delivery_end'   => $data['requested_delivery_end'] ?? null,
+            'fulfilment'               => $fulfilment,
         ];
 
         if ($type === 'hontal_kirim') {

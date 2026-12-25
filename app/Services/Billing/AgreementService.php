@@ -21,6 +21,10 @@ use Illuminate\Validation\ValidationException;
  * baseline are never commissionable under that agreement; customers first recorded after the lock are. A renewal that
  * starts the day after the previous revenue-share agreement ends keeps that baseline; one after a gap needs a new lock.
  * Every change is written to merchant_agreement_events; import visibility changes to merchant_admin_events.
+ *
+ * Pricing v2: a new revenue-share agreement counts every delivery order (commission_basis all_delivery, no baseline) and
+ * its setup fee (Rp1.000.000 per location) is invoiced once or in 3 instalments (setup_plan). Agreements made before
+ * keep the old basis (new_customers); the subscription model stays available for special deals.
  */
 class AgreementService
 {
@@ -28,13 +32,13 @@ class AgreementService
 
     public const DEFAULT_MONTHLY_FEE = 2000000;
 
-    public const DEFAULT_IMPLEMENTATION_FEE = 3000000;
+    public const DEFAULT_IMPLEMENTATION_FEE = 1000000;
 
     public const IMPORT_FEATURE = 'legacy_customer_import';
 
     /** Fields Hontal may still change once an agreement is active (dates that are already billed are protected) */
     private const EDITABLE_WHEN_ACTIVE = ['ends_on', 'reference', 'notes', 'implementation_deposit_paid_on', 'implementation_final_paid_on',
-        'onboarding_started_on', 'acquisition_launched_on'];
+        'onboarding_started_on', 'acquisition_launched_on', 'setup_plan'];
 
     public function __construct(private readonly FeatureManager $features) {}
 
@@ -45,8 +49,10 @@ class AgreementService
             'merchant_id'        => $merchantId,
             'model'              => $data['model'],
             'commission_rate'    => $revenueShare ? ($data['commission_rate'] ?? self::DEFAULT_RATE) : null,
+            'commission_basis'   => $revenueShare ? ($data['commission_basis'] ?? MerchantAgreement::BASIS_ALL_DELIVERY) : MerchantAgreement::BASIS_NEW_CUSTOMERS,
             'monthly_fee'        => $revenueShare ? null : ($data['monthly_fee'] ?? self::DEFAULT_MONTHLY_FEE),
             'implementation_fee' => $data['implementation_fee'] ?? self::DEFAULT_IMPLEMENTATION_FEE,
+            'setup_plan'         => array_key_exists('setup_plan', $data) ? $data['setup_plan'] : MerchantAgreement::SETUP_INSTALMENTS,
             'starts_on'          => $data['starts_on'],
             'ends_on'            => $data['ends_on'] ?? null,
             'status'             => 'draft',
@@ -57,7 +63,7 @@ class AgreementService
             'notes'              => $data['notes'] ?? null,
             'created_by'         => $user->id,
         ]);
-        $this->log($agreement, 'created', $agreement->only(['model', 'commission_rate', 'monthly_fee', 'starts_on', 'ends_on']), $user);
+        $this->log($agreement, 'created', $agreement->only(['model', 'commission_rate', 'commission_basis', 'monthly_fee', 'implementation_fee', 'setup_plan', 'starts_on', 'ends_on']), $user);
 
         return $agreement;
     }
@@ -77,10 +83,18 @@ class AgreementService
                 $this->assertNotBeforeInvoiced($agreement, $data['ends_on']);
             }
         }
+        $current = ['setup_plan' => $agreement->setup_plan, 'implementation_fee' => $agreement->implementation_fee, 'starts_on' => $agreement->starts_on?->toDateString()];
+        $setupChanged = collect($current)->contains(fn ($value, $key) => array_key_exists($key, $data) && (string) $data[$key] !== (string) $value);
+        if ($setupChanged && BillingInvoice::withoutGlobalScopes()->where('agreement_id', $agreement->id)->where('type', BillingInvoice::TYPE_SETUP)->where('status', '!=', 'void')->exists()) {
+            throw ValidationException::withMessages(['setup_plan' => 'A setup invoice has been issued; void it first to change the setup fee, plan or start date.']);
+        }
         if (isset($data['model']) && $data['model'] !== $agreement->model) {
             $revenueShare = $data['model'] === MerchantAgreement::MODEL_REVENUE_SHARE;
             $data['commission_rate'] = $revenueShare ? ($data['commission_rate'] ?? self::DEFAULT_RATE) : null;
             $data['monthly_fee'] = $revenueShare ? null : ($data['monthly_fee'] ?? self::DEFAULT_MONTHLY_FEE);
+            if (!$revenueShare) {
+                $data['commission_basis'] = MerchantAgreement::BASIS_NEW_CUSTOMERS;
+            }
         }
         $before = $agreement->only(array_keys($data));
         $agreement->fill($data);
@@ -114,7 +128,7 @@ class AgreementService
             $this->assertNoOverlap($agreement);
 
             $inherited = null;
-            if ($agreement->isRevenueShare()) {
+            if ($agreement->isRevenueShare() && !$agreement->isAllDelivery()) {
                 $previous = MerchantAgreement::withoutGlobalScopes()->where('merchant_id', $agreement->merchant_id)
                     ->where('id', '!=', $agreement->id)->where('model', MerchantAgreement::MODEL_REVENUE_SHARE)
                     ->whereIn('status', ['active', 'ended', 'terminated'])->whereNotNull('baseline_locked_at')
@@ -296,6 +310,9 @@ class AgreementService
         if (!$agreement->isRevenueShare() || $agreement->status !== 'active') {
             throw ValidationException::withMessages(['baseline' => 'Only an active revenue-share agreement has a customer baseline.']);
         }
+        if ($agreement->isAllDelivery()) {
+            throw ValidationException::withMessages(['baseline' => 'An agreement on every delivery order has no customer baseline.']);
+        }
         if ($agreement->baselineLocked()) {
             throw ValidationException::withMessages(['baseline' => 'The baseline is already locked; use a correction instead.']);
         }
@@ -318,7 +335,8 @@ class AgreementService
 
     private function assertNotBeforeInvoiced(MerchantAgreement $agreement, string $lastDay): void
     {
-        $billedTo = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $agreement->id)->where('status', '!=', 'void')->max('period_end');
+        $billedTo = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $agreement->id)->where('status', '!=', 'void')
+            ->where('type', '!=', BillingInvoice::TYPE_SETUP)->max('period_end'); // setup instalments are not monthly billing
         if ($billedTo && $lastDay < substr((string) $billedTo, 0, 10)) {
             throw ValidationException::withMessages(['ends_on' => 'Invoices already cover up to ' . substr((string) $billedTo, 0, 10) . '; void them first to end earlier.']);
         }

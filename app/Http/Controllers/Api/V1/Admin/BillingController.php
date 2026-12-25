@@ -22,6 +22,9 @@ use Illuminate\Support\Facades\DB;
  */
 class BillingController extends Controller
 {
+    /** A merchant whose delivery orders are worth more than this in a month: Hontal talks about a scheme that fits */
+    public const LARGE_ACCOUNT_VALUE = 20000000;
+
     public function __construct(
         private readonly AgreementService $agreements,
         private readonly InvoiceService $invoices,
@@ -35,16 +38,21 @@ class BillingController extends Controller
         [$first, $last] = CommissionCalculator::monthBounds($period);
         $orders = DB::table('delivery_orders')->whereNull('deleted_at')->whereBetween('requested_delivery_date', [$first, $last])
             ->groupBy('merchant_id')->selectRaw('merchant_id, COUNT(*) n')->pluck('n', 'merchant_id');
+        $deliveryValues = self::deliveryValues($first, $last);
         $agreements = MerchantAgreement::withoutGlobalScopes()->whereIn('status', ['active', 'ended', 'terminated'])
             ->where('starts_on', '<=', $last)->where(fn ($q) => $q->whereNull('ends_on')->orWhere('ends_on', '>=', $first))
             ->orderBy('starts_on')->get()->groupBy('merchant_id');
-        $invoices = BillingInvoice::withoutGlobalScopes()->where('period', $period)->where('status', '!=', 'void')->get()->keyBy('agreement_id');
+        $invoices = BillingInvoice::withoutGlobalScopes()->where('period', $period)->where('status', '!=', 'void')
+            ->where('type', '!=', BillingInvoice::TYPE_SETUP)->get()->keyBy('agreement_id');
 
         $rows = Merchant::withoutGlobalScopes()->orderBy('company_name')->get(['id', 'company_name', 'merchant_type'])
-            ->map(function ($m) use ($orders, $agreements, $invoices, $period) {
+            ->map(function ($m) use ($orders, $deliveryValues, $agreements, $invoices, $period) {
                 $agreement = ($agreements[$m->id] ?? collect())->last(); // the latest that covers the month
+                $deliveryValue = round((float) ($deliveryValues[$m->id] ?? 0), 2);
                 $row = ['merchant_id' => $m->id, 'merchant_name' => $m->company_name, 'merchant_type' => $m->merchant_type,
                     'orders' => (int) ($orders[$m->id] ?? 0), 'model' => $agreement?->model, 'agreement_id' => $agreement?->id,
+                    'commission_basis' => $agreement?->isRevenueShare() ? $agreement->commission_basis : null,
+                    'delivery_value' => $deliveryValue, 'large_account' => $deliveryValue > self::LARGE_ACCOUNT_VALUE,
                     'eligible_amount' => null, 'amount_due' => null, 'invoice' => null, 'estimate' => false];
                 if (!$agreement) {
                     return $row;
@@ -82,19 +90,25 @@ class BillingController extends Controller
             ->map(function ($a) use ($period) {
                 $calc = $this->calculator->calculate($a, $period);
                 unset($calc['lines']);
-                $invoice = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $a->id)->where('period', $period)->where('status', '!=', 'void')->first();
+                $invoice = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $a->id)->where('period', $period)->where('status', '!=', 'void')
+                    ->where('type', '!=', BillingInvoice::TYPE_SETUP)->first();
 
-                return ['agreement_id' => $a->id, 'model' => $a->model, 'calculation' => $calc,
+                return ['agreement_id' => $a->id, 'model' => $a->model, 'commission_basis' => $a->isRevenueShare() ? $a->commission_basis : null, 'calculation' => $calc,
                     'invoice' => $invoice ? $this->invoicePayload($invoice) : null, 'issuable' => $invoice ? null : $this->invoices->issuable($a, $period)];
             });
 
         $importEvents = DB::table('merchant_admin_events as e')->leftJoin('users as u', 'u.id', '=', 'e.user_id')
             ->where('e.merchant_id', $m->id)->where('e.setting', AgreementService::IMPORT_FEATURE)->orderByDesc('e.id')->limit(20)
             ->get(['e.old_value', 'e.new_value', 'e.reason', 'e.created_at', 'u.name as user']);
+        [$first, $last] = CommissionCalculator::monthBounds($period);
+        $deliveryValue = round((float) (self::deliveryValues($first, $last, $m->id)[$m->id] ?? 0), 2);
 
         return response()->json(['data' => [
             'merchant'   => $m,
             'period'     => $period,
+            'delivery_value' => $deliveryValue,
+            'large_account'  => $deliveryValue > self::LARGE_ACCOUNT_VALUE,
+            'large_account_value' => self::LARGE_ACCOUNT_VALUE,
             'customer_import' => [
                 'enabled' => $this->features->isEnabled($m->id, AgreementService::IMPORT_FEATURE),
                 'baseline_locked' => $this->agreements->hasLockedBaseline($m->id),
@@ -104,6 +118,8 @@ class BillingController extends Controller
             'month'      => $month,
             'agreements' => $all->map(fn ($a) => $this->agreementPayload($a) + [
                 'baseline_customers' => (int) ($snapshots[$a->id] ?? 0),
+                'setup_invoices' => array_map(fn ($s) => ['installment' => $s['installment'], 'period' => $s['period'], 'amount' => $s['amount'],
+                    'invoice' => $s['invoice'] ? $this->invoicePayload($s['invoice']) : null, 'issuable' => $s['issuable']], $this->invoices->setupStatus($a)),
                 'events' => ($events[$a->id] ?? collect())->map(fn ($e) => ['action' => $e->action, 'changes' => json_decode((string) $e->changes, true), 'at' => $e->created_at, 'user' => $e->user])->values(),
             ]),
             'invoices'   => BillingInvoice::withoutGlobalScopes()->where('merchant_id', $m->id)->orderByDesc('period')->orderByDesc('id')->get()
@@ -148,6 +164,15 @@ class BillingController extends Controller
     public function issue(Request $request, MerchantAgreement $agreement): JsonResponse
     {
         [$invoice, $created] = $this->invoices->issue($agreement, $this->period($request), $request->user());
+
+        return response()->json(['data' => $this->invoicePayload($invoice), 'created' => $created], $created ? 201 : 200);
+    }
+
+    /** A setup invoice: the single one, or instalment 1-3 (idempotent like the monthly invoice) */
+    public function issueSetup(Request $request, MerchantAgreement $agreement): JsonResponse
+    {
+        $data = $request->validate(['installment' => 'nullable|integer|in:1,2,3']);
+        [$invoice, $created] = $this->invoices->issueSetup($agreement, isset($data['installment']) ? (int) $data['installment'] : null, $request->user());
 
         return response()->json(['data' => $this->invoicePayload($invoice), 'created' => $created], $created ? 201 : 200);
     }
@@ -238,6 +263,8 @@ class BillingController extends Controller
         return $request->validate([
             'model'              => "{$req}|in:revenue_share,subscription",
             'commission_rate'    => 'nullable|numeric|min:0.01|max:100',
+            'commission_basis'   => 'nullable|in:new_customers,all_delivery',
+            'setup_plan'         => 'nullable|in:single,instalments',
             'monthly_fee'        => 'nullable|integer|min:1',
             'implementation_fee' => 'nullable|integer|min:0',
             'starts_on'          => "{$req}|date_format:Y-m-d",
@@ -251,6 +278,19 @@ class BillingController extends Controller
         ]);
     }
 
+    /**
+     * Each merchant's delivered delivery orders in a month by value (order value, delivery date in the month; Hontal Kirim
+     * and store pickups left out): the figure behind the large-account flag
+     */
+    private static function deliveryValues(string $first, string $last, ?int $merchantId = null)
+    {
+        return DB::table('delivery_orders')->whereNull('deleted_at')->whereBetween('requested_delivery_date', [$first, $last])
+            ->when($merchantId, fn ($q) => $q->where('merchant_id', $merchantId))
+            ->where('status', 'delivered')->where('fulfilment', 'delivery')
+            ->where(fn ($q) => $q->whereNull('delivery_type')->orWhere('delivery_type', '!=', 'hontal_kirim'))
+            ->groupBy('merchant_id')->selectRaw('merchant_id, SUM(order_value) v')->pluck('v', 'merchant_id');
+    }
+
     private function period(Request $request): string
     {
         $period = (string) $request->input('month', '');
@@ -262,7 +302,8 @@ class BillingController extends Controller
     {
         $today = CarbonImmutable::now(CommissionCalculator::timezone($a->merchant_id))->toDateString();
 
-        return $a->only(['id', 'merchant_id', 'model', 'monthly_fee', 'implementation_fee', 'status', 'baseline_inherited_from', 'reference', 'notes']) + [
+        return $a->only(['id', 'merchant_id', 'model', 'monthly_fee', 'implementation_fee', 'status', 'baseline_inherited_from', 'reference', 'notes', 'setup_plan']) + [
+            'commission_basis' => $a->isRevenueShare() ? ($a->commission_basis ?? MerchantAgreement::BASIS_NEW_CUSTOMERS) : null,
             'onboarding_started_on' => $a->onboarding_started_on?->toDateString(),
             'baseline_created_at' => $a->baseline_created_at?->toIso8601String(),
             'baseline_locked_at' => $a->baseline_locked_at?->toIso8601String(),
@@ -282,20 +323,23 @@ class BillingController extends Controller
     {
         $data = $i->only(['id', 'number', 'merchant_id', 'agreement_id', 'type', 'period', 'status', 'merchant_name', 'eligible_orders',
             'cancelled_orders', 'excluded_orders', 'amount_due', 'bank_name', 'bank_account_holder', 'bank_account_number', 'payment_instructions',
-            'client_reference', 'paid_reference', 'void_reason', 'replaces_invoice_id']) + [
+            'client_reference', 'paid_reference', 'void_reason', 'replaces_invoice_id', 'installment']) + [
             'period_start' => $i->period_start?->toDateString(), 'period_end' => $i->period_end?->toDateString(),
             'commission_rate' => $i->commission_rate !== null ? (float) $i->commission_rate : null,
             'eligible_amount' => (float) $i->eligible_amount,
             'issued_at' => $i->issued_at?->toIso8601String(), 'client_reported_at' => $i->client_reported_at?->toIso8601String(),
             'paid_on' => $i->paid_on?->toDateString(), 'verified_at' => $i->verified_at?->toIso8601String(), 'voided_at' => $i->voided_at?->toIso8601String(),
+            'commission_basis' => $i->type === BillingInvoice::TYPE_COMMISSION
+                ? (MerchantAgreement::withoutGlobalScopes()->whereKey($i->agreement_id)->value('commission_basis') ?? MerchantAgreement::BASIS_NEW_CUSTOMERS) : null,
         ];
         if ($full) {
             $data['lines'] = $i->lines()->orderBy('delivery_date')->orderBy('order_id')->get()
-                ->map(fn ($l) => $l->only(['order_id', 'order_number', 'customer_id', 'order_status', 'basis', 'included', 'reason']) + [
+                ->map(fn ($l) => $l->only(['order_id', 'order_number', 'customer_id', 'order_status', 'basis', 'included', 'reason', 'needs_check']) + [
                     'delivery_date' => $l->delivery_date?->toDateString(), 'product_subtotal' => (float) $l->product_subtotal,
                     'discount' => (float) $l->discount, 'delivery_fee' => (float) $l->delivery_fee, 'amount' => (float) $l->amount])->all();
             $data['events'] = InvoiceService::events($i->id);
             $data['reasons'] = CommissionCalculator::REASONS;
+            $data['needs_check'] = collect($data['lines'])->where('needs_check', true)->count();
         }
 
         return $data;

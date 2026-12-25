@@ -64,6 +64,7 @@ class PosController extends Controller
             'requested_delivery_start'   => 'nullable|date_format:H:i',
             'requested_delivery_end'     => 'nullable|date_format:H:i',
             'depot_id'                   => 'nullable|integer',
+            'fulfilment'                 => 'nullable|in:delivery,pickup',
         ]);
 
         $result = $this->pos->create($request->user(), $data);

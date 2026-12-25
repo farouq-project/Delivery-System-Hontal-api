@@ -12,6 +12,11 @@ class DeliveryOrder extends Model
 {
     use HasFactory, SoftDeletes;
 
+    /** Fulfilment: taken to the customer (every order before pricing v2) or picked up at the store */
+    public const FULFILMENT_DELIVERY = 'delivery';
+
+    public const FULFILMENT_PICKUP = 'pickup';
+
     protected static function booted(): void
     {
         static::addGlobalScope(new MerchantScope());
@@ -42,7 +47,7 @@ class DeliveryOrder extends Model
         'route_sequence', 'estimated_distance_m', 'estimated_duration_min', 'actual_distance_m',
         'import_batch_id', 'external_order_id', 'created_by', 'updated_by',
         'cashier_name', 'payment_method',
-        'delivery_type', 'depot_id', 'batch_id',
+        'delivery_type', 'depot_id', 'batch_id', 'fulfilment',
     ];
 
     protected $casts = [

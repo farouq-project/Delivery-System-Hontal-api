@@ -24,6 +24,9 @@ use Illuminate\Support\Facades\DB;
  * Commission = round(eligible amount × rate / 100) in whole rupiah.
  *
  * Subscription: the monthly fee prorated by the agreement's days in the month (fee × days ÷ days in the month).
+ *
+ * Revenue share on every delivery order (commission_basis all_delivery, pricing v2): see calculateAllDelivery(). The
+ * rules above stay exactly as they are for agreements on the old basis (new_customers).
  */
 class CommissionCalculator
 {
@@ -34,6 +37,8 @@ class CommissionCalculator
         'existing_customer'   => 'Customer is in the baseline',
         'no_customer'         => 'No customer or phone on the order',
         'no_amount'           => 'No commissionable amount',
+        'picked_up'           => 'Picked up at the store',
+        'hontal_kirim'        => 'Hontal Kirim order',
     ];
 
     public static function timezone(int $merchantId): string
@@ -78,6 +83,9 @@ class CommissionCalculator
 
     public function calculate(MerchantAgreement $agreement, string $period): array
     {
+        if ($agreement->isAllDelivery()) {
+            return $this->calculateAllDelivery($agreement, $period);
+        }
         $window = self::window($agreement, $period);
         $revenueShare = $agreement->isRevenueShare();
         $result = [
@@ -151,6 +159,87 @@ class CommissionCalculator
         foreach ($cancelled as $o) {
             $this->addLine($result, $o, substr((string) $o->requested_delivery_date, 0, 10),
                 ['product_subtotal' => 0.0, 'discount' => 0.0, 'delivery_fee' => 0.0, 'commissionable_amount' => 0.0, 'basis' => null], 'cancelled');
+        }
+
+        $result['eligible_amount'] = $eligibleCents / 100;
+        $result['amount_due'] = (int) round($eligibleCents * (float) $agreement->commission_rate / 10000, 0, PHP_ROUND_HALF_UP);
+
+        return $result;
+    }
+
+    /**
+     * Revenue share on every delivery order (pricing v2). The same month, first-delivery snapshot and amount rules as the
+     * old basis, without a customer baseline: old and new customers count alike, and an order without a customer counts
+     * when it was delivered and has a value. Not counted:
+     *   - cancelled before delivery (listed for the record);
+     *   - picked up at the store (fulfilment pickup);
+     *   - Hontal Kirim orders;
+     *   - recorded in Hontal before the agreement's first day;
+     *   - no commissionable amount (the delivery fee alone never counts).
+     * A counted order that has no driver is flagged needs_check ("perlu dicek"): it may have been picked up, but it is
+     * only excluded once someone marks it as picked up.
+     */
+    private function calculateAllDelivery(MerchantAgreement $agreement, string $period): array
+    {
+        $window = self::window($agreement, $period);
+        $result = [
+            'period' => $period, 'period_start' => $window[0] ?? null, 'period_end' => $window[1] ?? null,
+            'type' => 'commission', 'commission_basis' => MerchantAgreement::BASIS_ALL_DELIVERY,
+            'commission_rate' => (float) $agreement->commission_rate, 'baseline_locked' => null,
+            'orders' => 0, 'eligible_orders' => 0, 'eligible_amount' => 0.0, 'cancelled_orders' => 0, 'excluded_orders' => 0,
+            'excluded_by_reason' => [], 'needs_check' => 0, 'amount_due' => 0, 'proration' => null, 'lines' => [],
+        ];
+        if (!$window) {
+            return $result;
+        }
+        [$from, $until] = self::instants($agreement->merchant_id, $window[0], $window[1]);
+        $delivered = DeliveryOrder::withoutGlobalScopes()->whereNull('delivery_orders.deleted_at')
+            ->where('delivery_orders.merchant_id', $agreement->merchant_id)
+            ->leftJoin('commission_order_snapshots as s', 's.order_id', '=', 'delivery_orders.id')
+            ->whereRaw('COALESCE(s.delivered_at, delivery_orders.delivered_at) >= ? AND COALESCE(s.delivered_at, delivery_orders.delivered_at) < ?', [$from, $until])
+            ->orderByRaw('COALESCE(s.delivered_at, delivery_orders.delivered_at)')->orderBy('delivery_orders.id')
+            ->get(['delivery_orders.id', 'delivery_orders.order_number', 'delivery_orders.customer_id', 'delivery_orders.status',
+                'delivery_orders.order_value', 'delivery_orders.order_created_at', 'delivery_orders.created_at', 'delivery_orders.driver_id',
+                'delivery_orders.delivery_type', 'delivery_orders.fulfilment',
+                DB::raw('COALESCE(s.delivered_at, delivery_orders.delivered_at) as first_delivered_at'),
+                's.id as snapshot_id', 's.product_subtotal as s_subtotal', 's.discount as s_discount', 's.delivery_fee as s_fee',
+                's.commissionable_amount as s_amount', 's.basis as s_basis']);
+
+        $tz = self::timezone($agreement->merchant_id);
+        $recordedFrom = self::instants($agreement->merchant_id, $agreement->starts_on->toDateString(), $agreement->starts_on->toDateString())[0];
+        $live = CommissionableAmount::forOrders($delivered->whereNull('snapshot_id'));
+
+        $eligibleCents = 0;
+        foreach ($delivered as $o) {
+            $amount = $o->snapshot_id
+                ? ['product_subtotal' => (float) $o->s_subtotal, 'discount' => (float) $o->s_discount, 'delivery_fee' => (float) $o->s_fee,
+                    'commissionable_amount' => (float) $o->s_amount, 'basis' => $o->s_basis]
+                : $live[$o->id];
+            $reason = match (true) {
+                $o->fulfilment === DeliveryOrder::FULFILMENT_PICKUP => 'picked_up',
+                $o->delivery_type === 'hontal_kirim' => 'hontal_kirim',
+                (string) ($o->order_created_at ?? $o->created_at) < $recordedFrom => 'before_agreement',
+                $amount['commissionable_amount'] <= 0 => 'no_amount',
+                default => null,
+            };
+            $needsCheck = $reason === null && $o->driver_id === null;
+            $this->addLine($result, $o, CarbonImmutable::parse($o->first_delivered_at, config('app.timezone'))->setTimezone($tz)->toDateString(), $amount, $reason);
+            $result['lines'][array_key_last($result['lines'])]['needs_check'] = $needsCheck;
+            $result['needs_check'] += $needsCheck ? 1 : 0;
+            if ($reason === null) {
+                $eligibleCents += (int) round($amount['commissionable_amount'] * 100);
+            }
+        }
+
+        $cancelled = DeliveryOrder::withoutGlobalScopes()->whereNull('delivery_orders.deleted_at')
+            ->where('delivery_orders.merchant_id', $agreement->merchant_id)->where('status', 'cancelled')->whereNull('delivered_at')
+            ->whereNotExists(fn ($q) => $q->from('commission_order_snapshots')->whereColumn('commission_order_snapshots.order_id', 'delivery_orders.id'))
+            ->whereBetween('requested_delivery_date', $window)->orderBy('requested_delivery_date')->orderBy('id')
+            ->get(['id', 'order_number', 'customer_id', 'status', 'order_value', 'requested_delivery_date']);
+        foreach ($cancelled as $o) {
+            $this->addLine($result, $o, substr((string) $o->requested_delivery_date, 0, 10),
+                ['product_subtotal' => 0.0, 'discount' => 0.0, 'delivery_fee' => 0.0, 'commissionable_amount' => 0.0, 'basis' => null], 'cancelled');
+            $result['lines'][array_key_last($result['lines'])]['needs_check'] = false;
         }
 
         $result['eligible_amount'] = $eligibleCents / 100;

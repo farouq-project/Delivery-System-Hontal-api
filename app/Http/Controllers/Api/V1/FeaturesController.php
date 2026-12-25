@@ -28,6 +28,9 @@ class FeaturesController extends Controller
             'customer_import' => $merchantId ? $this->features->isEnabled($merchantId, \App\Services\Billing\AgreementService::IMPORT_FEATURE) : false,
             // Follow-up & promo buttons in CRM (the owner's switch on the WhatsApp page)
             'wa_outreach' => $merchantId ? \App\Models\WaOutreachSetting::for((int) $merchantId)->enabled : false,
+            // Pricing v2 (5% of every delivery order): the cashier chooses delivered or picked up in POS, and admins can
+            // change it on the order; off for merchants on the old rule, whose POS stays as it is
+            'fulfilment_choice' => $merchantId ? \App\Services\Billing\OrderFulfilment::requiresChoice((int) $merchantId) : false,
         ];
 
         if (in_array($user->role, ['super_admin', 'developer'])) {

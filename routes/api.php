@@ -16,6 +16,7 @@ use App\Http\Controllers\Api\V1\OrderController;
 use App\Http\Controllers\Api\V1\ReportController;
 use App\Http\Controllers\Api\V1\CrmController;
 use App\Http\Controllers\Api\V1\MerchantBillingController;
+use App\Http\Controllers\Api\V1\OrderFulfilmentController;
 use App\Http\Controllers\Api\V1\WhatsAppSettingsController;
 use App\Http\Controllers\Api\V1\AlertsController;
 use App\Http\Controllers\Api\Webhooks\WhatsAppWebhookController;
@@ -159,6 +160,8 @@ Route::prefix('v1')->group(function () {
         Route::post('orders/{order}/unassign', [OrderController::class, 'unassign']);
         Route::post('orders/{order}/status',  [OrderController::class, 'updateStatus']);
         Route::get('orders/{order}/history',  [OrderController::class, 'history']);
+        Route::get('orders/{order}/fulfilment',   [OrderFulfilmentController::class, 'show']);
+        Route::patch('orders/{order}/fulfilment', [OrderFulfilmentController::class, 'update']);
         Route::apiResource('orders', OrderController::class);
 
         // Reports
@@ -486,6 +489,7 @@ Route::prefix('v1')->group(function () {
             Route::post('agreements/{agreement}/end',             [BillingController::class, 'end']);
             Route::get('agreements/{agreement}/preview',          [BillingController::class, 'preview']);
             Route::post('agreements/{agreement}/invoices',        [BillingController::class, 'issue']);
+            Route::post('agreements/{agreement}/setup-invoices',  [BillingController::class, 'issueSetup']);
             Route::get('agreements/{agreement}/baseline',         [BillingController::class, 'baseline']);
             Route::post('agreements/{agreement}/baseline/start',  [BillingController::class, 'startBaseline']);
             Route::post('agreements/{agreement}/baseline/lock',   [BillingController::class, 'lockBaseline']);

@@ -43,7 +43,8 @@ class MerchantBillingController extends Controller
             ->orderByDesc('starts_on')->orderByDesc('id')->get();
         $month = $agreements->filter(fn ($a) => CommissionCalculator::window($a, $period))->sortBy('starts_on')->values()
             ->map(function ($a) use ($period) {
-                $invoice = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $a->id)->where('period', $period)->where('status', '!=', 'void')->first();
+                $invoice = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $a->id)->where('period', $period)->where('status', '!=', 'void')
+                    ->where('type', '!=', BillingInvoice::TYPE_SETUP)->first();
                 $calc = $this->calculator->calculate($a, $period);
                 unset($calc['lines']);
 

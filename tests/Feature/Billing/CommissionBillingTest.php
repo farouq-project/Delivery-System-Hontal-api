@@ -62,6 +62,8 @@ class CommissionBillingTest extends TestCase
 
     private function agreement(array $data, ?Merchant $m = null, bool $activate = true): MerchantAgreement
     {
+        // These tests cover the old rule (new customers after the baseline); new agreements default to every delivery order
+        $data += $data['model'] === 'revenue_share' ? ['commission_basis' => 'new_customers'] : [];
         $id = $this->actingAs($this->admin)->postJson('/api/v1/admin/billing/merchants/' . ($m ?? $this->shop)->id . '/agreements', $data)
             ->assertCreated()->json('data.id');
         if ($activate) {

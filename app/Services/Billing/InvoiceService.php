@@ -17,6 +17,9 @@ use Illuminate\Validation\ValidationException;
  * same invoice; the database's unique key backs this up). An issued invoice keeps the figures and order lines it was
  * issued with; a correction is a void (unpaid invoices only) followed by a new invoice that records what it replaces.
  * Payment is manual: the client may report a payment reference, and Hontal confirms the payment.
+ *
+ * Setup invoices (pricing v2): the setup fee once, or each of its 3 instalments (MerchantAgreement::setupSchedule), one
+ * live invoice per instalment, by the same rules (idempotent, void and reissue, manual payment).
  */
 class InvoiceService
 {
@@ -132,6 +135,91 @@ class InvoiceService
                     throw $e;
                 }
                 // Another request issued it, or took the number, at the same moment: look again
+            }
+        }
+    }
+
+    /** The agreement's setup invoices: each scheduled one with its live invoice (or why it cannot be issued yet) */
+    public function setupStatus(MerchantAgreement $agreement): array
+    {
+        $live = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $agreement->id)->where('type', BillingInvoice::TYPE_SETUP)
+            ->where('status', '!=', 'void')->get()->keyBy('period');
+
+        return array_map(fn ($s) => $s + ['invoice' => $live[$s['period']] ?? null, 'issuable' => isset($live[$s['period']]) ? null : $this->setupIssuable($agreement, $s)],
+            $agreement->setupSchedule());
+    }
+
+    /** Whether a setup instalment can be invoiced now: the first (or the single invoice) at any time, the others from their month */
+    public function setupIssuable(MerchantAgreement $agreement, array $entry): ?string
+    {
+        $first = ($entry['installment'] ?? 1) === 1;
+        if ($agreement->status === 'draft' && !$first) {
+            return 'Activate the agreement first; only the first instalment can be invoiced before that.';
+        }
+        $month = CarbonImmutable::now(CommissionCalculator::timezone($agreement->merchant_id))->format('Y-m');
+        if (!$first && $entry['period'] > $month) {
+            return 'Instalment ' . $entry['installment'] . ' can be invoiced from ' . $entry['period'] . '-01.';
+        }
+
+        return null;
+    }
+
+    /** @return array{0: BillingInvoice, 1: bool} the setup invoice (installment null = the single invoice), and whether it was created now */
+    public function issueSetup(MerchantAgreement $agreement, ?int $installment, User $user): array
+    {
+        $entry = collect($agreement->setupSchedule())->firstWhere('installment', $installment);
+        if (!$entry) {
+            throw ValidationException::withMessages(['installment' => $agreement->setup_plan
+                ? 'This agreement has no such setup instalment.' : 'Choose how the setup fee is invoiced first (once or in 3 instalments).']);
+        }
+        if ($why = $this->setupIssuable($agreement, $entry)) {
+            throw ValidationException::withMessages(['installment' => $why]);
+        }
+        $type = BillingInvoice::TYPE_SETUP;
+        [$first, $last] = CommissionCalculator::monthBounds($entry['period']);
+
+        for ($attempt = 1; ; $attempt++) {
+            try {
+                return DB::transaction(function () use ($agreement, $entry, $type, $first, $last, $user) {
+                    MerchantAgreement::withoutGlobalScopes()->whereKey($agreement->id)->lockForUpdate()->first();
+                    $live = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $agreement->id)->where('type', $type)
+                        ->where('period', $entry['period'])->where('status', '!=', 'void')->first();
+                    if ($live) {
+                        return [$live, false];
+                    }
+                    $bank = self::paymentDetails();
+                    $replaces = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $agreement->id)->where('type', $type)
+                        ->where('period', $entry['period'])->where('status', 'void')->latest('id')->value('id');
+                    $invoice = BillingInvoice::create([
+                        'number'               => $this->nextNumber($entry['period']),
+                        'merchant_id'          => $agreement->merchant_id,
+                        'agreement_id'         => $agreement->id,
+                        'type'                 => $type,
+                        'installment'          => $entry['installment'],
+                        'period'               => $entry['period'],
+                        'period_start'         => $first,
+                        'period_end'           => $last,
+                        'status'               => 'issued',
+                        'active_slot'          => 1,
+                        'merchant_name'        => Merchant::withoutGlobalScopes()->whereKey($agreement->merchant_id)->value('company_name'),
+                        'amount_due'           => $entry['amount'],
+                        'bank_name'            => $bank['bank_name'] ?: null,
+                        'bank_account_holder'  => $bank['bank_account_holder'] ?: null,
+                        'bank_account_number'  => $bank['bank_account_number'] ?: null,
+                        'payment_instructions' => self::paymentInstructions(),
+                        'issued_at'            => now(),
+                        'issued_by'            => $user->id,
+                        'replaces_invoice_id'  => $replaces,
+                    ]);
+                    $this->log($invoice, 'issued', ['amount_due' => $invoice->amount_due, 'setup_plan' => $agreement->setup_plan,
+                        'installment' => $entry['installment'], 'setup_fee' => (int) $agreement->implementation_fee, 'replaces' => $replaces], $user);
+
+                    return [$invoice, true];
+                });
+            } catch (UniqueConstraintViolationException $e) {
+                if ($attempt >= 5) {
+                    throw $e;
+                }
             }
         }
     }
