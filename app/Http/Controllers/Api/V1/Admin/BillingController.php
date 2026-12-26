@@ -140,7 +140,8 @@ class BillingController extends Controller
         $period = $this->period($request);
         $calc = $this->calculator->calculate($agreement, $period);
 
-        return response()->json(['data' => $calc + ['issuable' => $this->invoices->issuable($agreement, $period), 'reasons' => CommissionCalculator::REASONS]]);
+        return response()->json(['data' => $calc + ['issuable' => $this->invoices->issuable($agreement, $period), 'reasons' => CommissionCalculator::REASONS,
+            'check_details' => self::checkDetails($calc['lines'])]]);
     }
 
     public function storeAgreement(Request $request, int $merchant): JsonResponse
@@ -186,7 +187,7 @@ class BillingController extends Controller
 
     public function invoice(BillingInvoice $invoice): JsonResponse
     {
-        return response()->json(['data' => $this->invoicePayload($invoice, true)]);
+        return response()->json(['data' => $this->invoicePayload($invoice, true) + ['check_details' => self::checkDetails($invoice->lines()->get()->all())]]);
     }
 
     public function markPaid(Request $request, BillingInvoice $invoice): JsonResponse
@@ -285,6 +286,19 @@ class BillingController extends Controller
         ]);
     }
 
+    /**
+     * For Hontal only: the driver history of pickups and cancelled orders flagged "perlu dicek"
+     *
+     * @param  iterable<array|object>  $lines
+     */
+    public static function checkDetails(iterable $lines): array
+    {
+        $ids = collect($lines)->map(fn ($l) => (array) (is_object($l) && method_exists($l, 'toArray') ? $l->toArray() : $l))
+            ->filter(fn ($l) => !empty($l['needs_check']) && empty($l['included']))->pluck('order_id')->map(fn ($id) => (int) $id)->values()->all();
+
+        return \App\Services\Orders\OrderDriverLog::history($ids);
+    }
+
     private function period(Request $request): string
     {
         $period = (string) $request->input('month', '');
@@ -333,7 +347,12 @@ class BillingController extends Controller
                     'discount' => (float) $l->discount, 'delivery_fee' => (float) $l->delivery_fee, 'amount' => (float) $l->amount])->all();
             $data['events'] = InvoiceService::events($i->id);
             $data['reasons'] = CommissionCalculator::REASONS;
-            $data['needs_check'] = collect($data['lines'])->where('needs_check', true)->count();
+            $lines = collect($data['lines']);
+            $data['needs_check'] = $lines->where('needs_check', true)->where('included', true)->count();
+            $data['needs_check_had_driver'] = $lines->where('needs_check', true)->where('included', false)->count();
+            // How many pickups and cancelled orders there were, and what they were worth (the 5% basis)
+            $data['excluded_summary'] = $lines->where('included', false)->groupBy('reason')
+                ->map(fn ($g) => ['count' => $g->count(), 'value' => round($g->sum('amount'), 2)])->all();
         }
 
         return $data;

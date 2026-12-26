@@ -5,6 +5,7 @@ namespace App\Services\Billing;
 use App\Models\DeliveryOrder;
 use App\Models\Merchant;
 use App\Models\MerchantAgreement;
+use App\Services\Orders\OrderDriverLog;
 use App\Services\WhatsApp\PhoneNumber;
 use Carbon\CarbonImmutable;
 use Illuminate\Support\Facades\DB;
@@ -177,7 +178,9 @@ class CommissionCalculator
      *   - recorded in Hontal before the agreement's first day;
      *   - no commissionable amount (the delivery fee alone never counts).
      * A counted order that has no driver is flagged needs_check ("perlu dicek"): it may have been picked up, but it is
-     * only excluded once someone marks it as picked up.
+     * only excluded once someone marks it as picked up. A pickup or cancelled order that once had a driver is flagged
+     * too (for Hontal to check; it stays excluded). Cancelled orders carry the value they would have had, so the
+     * invoice can show how many pickups and cancelled orders there were and what they were worth.
      */
     private function calculateAllDelivery(MerchantAgreement $agreement, string $period): array
     {
@@ -187,7 +190,8 @@ class CommissionCalculator
             'type' => 'commission', 'commission_basis' => MerchantAgreement::BASIS_ALL_DELIVERY,
             'commission_rate' => (float) $agreement->commission_rate, 'baseline_locked' => null,
             'orders' => 0, 'eligible_orders' => 0, 'eligible_amount' => 0.0, 'cancelled_orders' => 0, 'excluded_orders' => 0,
-            'excluded_by_reason' => [], 'needs_check' => 0, 'amount_due' => 0, 'proration' => null, 'lines' => [],
+            'excluded_by_reason' => [], 'excluded_value_by_reason' => [], 'needs_check' => 0, 'needs_check_had_driver' => 0,
+            'amount_due' => 0, 'proration' => null, 'lines' => [],
         ];
         if (!$window) {
             return $result;
@@ -236,10 +240,23 @@ class CommissionCalculator
             ->whereNotExists(fn ($q) => $q->from('commission_order_snapshots')->whereColumn('commission_order_snapshots.order_id', 'delivery_orders.id'))
             ->whereBetween('requested_delivery_date', $window)->orderBy('requested_delivery_date')->orderBy('id')
             ->get(['id', 'order_number', 'customer_id', 'status', 'order_value', 'requested_delivery_date']);
+        $cancelledAmounts = CommissionableAmount::forOrders($cancelled);
         foreach ($cancelled as $o) {
-            $this->addLine($result, $o, substr((string) $o->requested_delivery_date, 0, 10),
-                ['product_subtotal' => 0.0, 'discount' => 0.0, 'delivery_fee' => 0.0, 'commissionable_amount' => 0.0, 'basis' => null], 'cancelled');
+            $this->addLine($result, $o, substr((string) $o->requested_delivery_date, 0, 10), $cancelledAmounts[$o->id], 'cancelled');
             $result['lines'][array_key_last($result['lines'])]['needs_check'] = false;
+        }
+
+        // Pickups and cancelled orders that once had a driver: "perlu dicek" for Hontal (never charged automatically)
+        $watch = collect($result['lines'])->whereIn('reason', ['picked_up', 'cancelled'])->pluck('order_id')->all();
+        $history = OrderDriverLog::history($watch);
+        foreach ($result['lines'] as $i => $line) {
+            if (in_array($line['reason'], ['picked_up', 'cancelled'], true) && ($history[$line['order_id']]['had_driver'] ?? false)) {
+                $result['lines'][$i]['needs_check'] = true;
+                $result['needs_check_had_driver']++;
+            }
+            if (!$line['included']) {
+                $result['excluded_value_by_reason'][$line['reason']] = round(($result['excluded_value_by_reason'][$line['reason']] ?? 0) + $line['amount'], 2);
+            }
         }
 
         $result['eligible_amount'] = $eligibleCents / 100;

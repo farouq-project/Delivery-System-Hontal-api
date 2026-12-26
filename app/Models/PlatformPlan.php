@@ -21,6 +21,8 @@ class PlatformPlan extends Model
         'priority_support'      => 'Priority Support',
         'pos'                   => 'POS / Kasir',
         'inventory'             => 'Inventory',
+        // Merchants on 5% of every delivery order: POS is for delivered orders only unless Hontal turns this on
+        'pos_walk_in'           => 'Pakai kasir untuk penjualan di toko',
     ];
 
     protected $fillable = [

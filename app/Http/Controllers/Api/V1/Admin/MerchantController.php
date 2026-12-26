@@ -240,6 +240,7 @@ class MerchantController extends Controller
             ['is_enabled' => false]
         );
         $feature->update(['is_enabled' => $data['enabled']]);
+        \Illuminate\Support\Facades\Cache::forget("feature:{$merchant->id}:{$featureKey}"); // takes effect now, not after the cache expires
 
         MerchantActivityService::log(
             $merchant->id,

@@ -46,7 +46,7 @@ class MerchantBillingController extends Controller
                 $invoice = BillingInvoice::withoutGlobalScopes()->where('agreement_id', $a->id)->where('period', $period)->where('status', '!=', 'void')
                     ->where('type', '!=', BillingInvoice::TYPE_SETUP)->first();
                 $calc = $this->calculator->calculate($a, $period);
-                unset($calc['lines']);
+                unset($calc['lines'], $calc['needs_check_had_driver']); // the latter is for Hontal only
 
                 return ['agreement' => $this->publicAgreement($a), 'calculation' => $calc, 'invoiced' => (bool) $invoice,
                     'invoice' => $invoice ? BillingController::invoicePayload($invoice) : null];
@@ -69,6 +69,9 @@ class MerchantBillingController extends Controller
         $row = $this->ownInvoice($request, $invoice);
         $data = BillingController::invoicePayload($row, true);
         $data['events'] = array_values(array_map(fn ($e) => ['action' => $e['action'], 'at' => $e['at']], $data['events']));
+        // "Perlu dicek" on pickups / cancelled orders that once had a driver is for Hontal only
+        unset($data['needs_check_had_driver']);
+        $data['lines'] = array_map(fn ($l) => $l['included'] ? $l : ['needs_check' => false] + $l, $data['lines']);
 
         return response()->json(['data' => $data]);
     }

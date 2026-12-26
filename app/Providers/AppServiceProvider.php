@@ -44,5 +44,6 @@ class AppServiceProvider extends ServiceProvider
         Customer::observe(CustomerObserver::class);
         DeliveryOrder::observe(DeliveryOrderObserver::class);
         DeliveryOrder::observe(WhatsAppOrderObserver::class); // WhatsApp notifications (off unless enabled per merchant)
+        DeliveryOrder::observe(\App\Observers\OrderDriverObserver::class); // who gave or took back each order's driver
     }
 }

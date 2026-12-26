@@ -61,13 +61,15 @@ class PosTransactionService
     /**
      * @return array{transaction: PosTransaction, warnings: array<int, array<string, mixed>>}
      */
-    /** Stored as the address of a store pickup entered without one (the column is required) */
-    public const PICKUP_ADDRESS = 'Ambil di toko';
-
     public function create(User $user, array $data): array
     {
         $merchantId = $user->merchant_id;
         $isDelivery = $data['type'] === PosTransaction::TYPE_DELIVERY;
+
+        // 5% of every delivery order: POS is for delivered orders; selling in the store needs Hontal's switch
+        if (!$isDelivery && !self::walkInAllowed((int) $merchantId)) {
+            throw ValidationException::withMessages(['type' => ['Kasir hanya untuk pesanan yang diantar.']]);
+        }
 
         $this->validatePaymentMethod($merchantId, $data['payment_method']);
         $cashierName = $this->validateCashier($merchantId, $data['cashier_name'] ?? null);
@@ -95,12 +97,6 @@ class PosTransactionService
                 $order = $delivery['delivery_type'] === 'hontal_kirim'
                     ? $this->createKirimOrder($user, $delivery, $lines, $total, $data['payment_method'])
                     : $this->createSistemOrder($user, $delivery, $lines, $total, $data['payment_method'], $cashierName);
-                if ($delivery['fulfilment'] !== null) {
-                    if ($delivery['fulfilment'] !== DeliveryOrder::FULFILMENT_DELIVERY) {
-                        $order->forceFill(['fulfilment' => $delivery['fulfilment']])->save();
-                    }
-                    OrderFulfilment::recordChoice($order, $user);
-                }
             }
 
             $transaction = PosTransaction::create([
@@ -167,6 +163,13 @@ class PosTransactionService
      * Locks every product in the cart (ordered by id, so two concurrent sales can't deadlock)
      * and prices each line from the unit's current selling price — never from the client.
      */
+    /** In-store sales: always for merchants on the old rule; for the new rule only when Hontal turned the switch on */
+    public static function walkInAllowed(int $merchantId): bool
+    {
+        return !OrderFulfilment::onAllDeliveryRule($merchantId)
+            || app(\App\Services\FeatureManager::class)->isEnabled($merchantId, OrderFulfilment::WALK_IN_FEATURE);
+    }
+
     private function buildLines(int $merchantId, array $items): array
     {
         $unitIds = array_map(fn ($i) => (int) $i['product_unit_id'], $items);
@@ -297,36 +300,25 @@ class PosTransactionService
         if (empty($customerName)) {
             throw ValidationException::withMessages(['customer_name' => ['Customer name is required.']]);
         }
-        $pickup = ($data['fulfilment'] ?? null) === DeliveryOrder::FULFILMENT_PICKUP;
-        if (empty($data['delivery_address']) && !$pickup) {
+        if (empty($data['delivery_address'])) {
             throw ValidationException::withMessages(['delivery_address' => ['Delivery address is required.']]);
         }
 
         $lat = $data['delivery_latitude'] ?? null;
         $lng = $data['delivery_longitude'] ?? null;
 
-        // Pricing v2: a merchant on the new rule must say whether the order is delivered or picked up (nothing preselected)
-        $fulfilment = $data['fulfilment'] ?? null;
-        if ($fulfilment === null && OrderFulfilment::requiresChoice($merchantId)) {
-            throw ValidationException::withMessages(['fulfilment' => ['Choose: delivered or picked up at the store.']]);
-        }
-        if ($fulfilment === DeliveryOrder::FULFILMENT_PICKUP && $type === 'hontal_kirim') {
-            throw ValidationException::withMessages(['fulfilment' => ['A Hontal Kirim order is always delivered.']]);
-        }
-
         $prepared = [
             'delivery_type'            => $type,
             'customer_id'              => $customerId,
             'customer_name'            => $customerName,
             'customer_phone'           => $customerPhone,
-            'delivery_address'         => ($data['delivery_address'] ?? null) ?: self::PICKUP_ADDRESS, // a pickup without an address
+            'delivery_address'         => $data['delivery_address'],
             'delivery_latitude'        => $lat,
             'delivery_longitude'       => $lng,
             'delivery_notes'           => $data['delivery_notes'] ?? null,
             'requested_delivery_date'  => $data['requested_delivery_date'] ?? null,
             'requested_delivery_start' => $data['requested_delivery_start'] ?? null,
             'requested_delivery_end'   => $data['requested_delivery_end'] ?? null,
-            'fulfilment'               => $fulfilment,
         ];
 
         if ($type === 'hontal_kirim') {
@@ -336,7 +328,7 @@ class PosTransactionService
             return $this->prepareKirim($merchantId, $data, $prepared);
         }
 
-        if (($lat === null || $lng === null) && !empty($prepared['delivery_address']) && !$pickup) {
+        if (($lat === null || $lng === null) && !empty($prepared['delivery_address'])) {
             $geo = $this->geocoder->geocode($prepared['delivery_address']);
             if ($geo) {
                 $prepared['delivery_latitude']  = $geo['latitude'];

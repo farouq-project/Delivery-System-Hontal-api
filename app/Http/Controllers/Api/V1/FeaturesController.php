@@ -28,9 +28,11 @@ class FeaturesController extends Controller
             'customer_import' => $merchantId ? $this->features->isEnabled($merchantId, \App\Services\Billing\AgreementService::IMPORT_FEATURE) : false,
             // Follow-up & promo buttons in CRM (the owner's switch on the WhatsApp page)
             'wa_outreach' => $merchantId ? \App\Models\WaOutreachSetting::for((int) $merchantId)->enabled : false,
-            // Pricing v2 (5% of every delivery order): the cashier chooses delivered or picked up in POS, and admins can
-            // change it on the order; off for merchants on the old rule, whose POS stays as it is
-            'fulfilment_choice' => $merchantId ? \App\Services\Billing\OrderFulfilment::requiresChoice((int) $merchantId) : false,
+            // Pricing v2 (5% of every delivery order): admins can mark an order as picked up at the store; off for
+            // merchants on the old rule
+            'fulfilment_choice' => $merchantId ? \App\Services\Billing\OrderFulfilment::onAllDeliveryRule((int) $merchantId) : false,
+            // POS for delivered orders only (the new rule, unless Hontal turned on in-store sales); old merchants: false
+            'pos_delivery_only' => $merchantId ? !\App\Services\Pos\PosTransactionService::walkInAllowed((int) $merchantId) : false,
         ];
 
         if (in_array($user->role, ['super_admin', 'developer'])) {

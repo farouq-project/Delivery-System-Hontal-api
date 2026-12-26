@@ -235,33 +235,46 @@ class PricingV2BillingTest extends TestCase
         $this->actingAs($this->owner)->patchJson("/api/v1/orders/{$order->id}/fulfilment", ['fulfilment' => 'pickup'])->assertOk();
     }
 
-    public function test_pos_on_the_new_rule_requires_the_choice_and_the_old_merchants_pos_is_unchanged(): void
+    public function test_pos_on_the_new_rule_is_delivery_only_unless_hontal_turns_on_in_store_sales(): void
     {
         $this->at('2027-01-20 10:00:00');
         $oldShop = Merchant::factory()->create(['company_name' => 'Toko Lama']);
         $oldOwner = User::factory()->create(['role' => 'merchant_owner', 'merchant_id' => $oldShop->id]);
         $this->agreement(['commission_basis' => 'new_customers'], $oldShop);
-        $this->agreement(activate: false); // the new rule from the draft on
+        $a = $this->agreement(); // every delivery order, from 1 Jan
         $units = [$this->owner->id => $this->eggUnit($this->owner), $oldOwner->id => $this->eggUnit($oldOwner)];
 
-        $this->actingAs($this->owner)->getJson('/api/v1/features')->assertJsonPath('data.fulfilment_choice', true);
-        $this->actingAs($oldOwner)->getJson('/api/v1/features')->assertJsonPath('data.fulfilment_choice', false);
+        $this->actingAs($this->owner)->getJson('/api/v1/features')->assertJsonPath('data.pos_delivery_only', true)->assertJsonPath('data.fulfilment_choice', true);
+        $this->actingAs($oldOwner)->getJson('/api/v1/features')->assertJsonPath('data.pos_delivery_only', false)->assertJsonPath('data.fulfilment_choice', false);
 
         $sale = fn (User $u, array $extra = []) => $this->actingAs($u)->postJson('/api/v1/pos/transactions', $extra + [
-            'type' => 'delivery', 'items' => [['product_unit_id' => $units[$u->id], 'qty' => 1]], 'payment_method' => 'transfer',
-            'customer_name' => 'Ibu Demo', 'customer_phone' => '081200000001', 'delivery_address' => 'Jl. Contoh 1, Bandung',
+            'type' => 'delivery', 'items' => [['product_unit_id' => $units[$u->id], 'qty' => 2]], 'payment_method' => 'transfer', 'discount' => 5000,
+            'delivery_fee' => 8000, 'customer_name' => 'Ibu Demo', 'customer_phone' => '081200000001', 'delivery_address' => 'Jl. Contoh 1, Bandung',
             'delivery_latitude' => -6.92, 'delivery_longitude' => 107.62]);
+        $walkIn = fn (User $u) => $this->actingAs($u)->postJson('/api/v1/pos/transactions', ['type' => 'walk_in', 'payment_method' => 'cash',
+            'amount_paid' => 100000, 'items' => [['product_unit_id' => $units[$u->id], 'qty' => 1]]]);
 
-        $sale($this->owner)->assertStatus(422)->assertJsonValidationErrors('fulfilment');
+        // Every POS order is delivered (a "pickup" sent by an old screen is ignored), the address is required, and it counts for 5%
+        $walkIn($this->owner)->assertStatus(422)->assertJsonValidationErrors('type');
+        $sale($this->owner, ['delivery_address' => ''])->assertStatus(422)->assertJsonValidationErrors('delivery_address');
         $orderId = $sale($this->owner, ['fulfilment' => 'pickup'])->assertCreated()->json('data.delivery_order_id');
-        $this->assertSame('pickup', DeliveryOrder::withoutGlobalScopes()->find($orderId)->fulfilment);
-        $this->assertSame([null, 'pickup', 'pos', $this->owner->id], array_values((array) DB::table('order_fulfilment_changes')
-            ->where('order_id', $orderId)->first(['from_value', 'to_value', 'source', 'user_id'])));
-        $sale($this->owner, ['fulfilment' => 'pickup', 'delivery_type' => 'hontal_kirim'])->assertStatus(422);
+        $this->assertSame('delivery', DeliveryOrder::withoutGlobalScopes()->find($orderId)->fulfilment);
+        DB::table('delivery_orders')->where('id', $orderId)->update(['status' => 'delivered', 'delivered_at' => '2027-01-20 11:00:00', 'driver_id' => $this->driver()]);
+        $line = collect($this->preview($a)['lines'])->firstWhere('order_id', $orderId);
+        $this->assertSame([true, 55000.0, 8000.0], [$line['included'], (float) $line['amount'], (float) $line['delivery_fee']]); // 2 x 30.000 - 5.000
 
-        $oldOrder = $sale($oldOwner)->assertCreated()->json('data.delivery_order_id');
-        $this->assertSame('delivery', DeliveryOrder::withoutGlobalScopes()->find($oldOrder)->fulfilment);
-        $this->assertSame(0, DB::table('order_fulfilment_changes')->where('order_id', $oldOrder)->count());
+        // Only Hontal can turn on in-store sales; then they are allowed and never counted
+        $this->actingAs($this->owner)->patchJson("/api/v1/admin/merchants/{$this->shop->id}/features/pos_walk_in", ['enabled' => true])->assertForbidden();
+        $this->actingAs($this->admin)->patchJson("/api/v1/admin/merchants/{$this->shop->id}/features/pos_walk_in", ['enabled' => true])->assertOk();
+        $this->actingAs($this->owner)->getJson('/api/v1/features')->assertJsonPath('data.pos_delivery_only', false);
+        $this->assertNull($walkIn($this->owner)->assertCreated()->json('data.delivery_order_id'));
+        $p = $this->preview($a);
+        $this->assertSame([1, 55000.0], [$p['eligible_orders'], (float) $p['eligible_amount']]);
+
+        // The old rule: POS as before (walk-in and delivery, no switch needed)
+        $this->assertNull($walkIn($oldOwner)->assertCreated()->json('data.delivery_order_id'));
+        $old = $sale($oldOwner)->assertCreated()->json('data.delivery_order_id');
+        $this->assertSame('delivery', DeliveryOrder::withoutGlobalScopes()->find($old)->fulfilment);
 
         // A chat order (or any order created without a choice) is delivered
         $chat = DeliveryOrder::factory()->create(['merchant_id' => $this->shop->id]);

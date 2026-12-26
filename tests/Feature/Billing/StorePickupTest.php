@@ -57,7 +57,7 @@ class StorePickupTest extends TestCase
         return [$route, $driver, $driverUser, $orders];
     }
 
-    public function test_pos_needs_no_address_for_a_store_pickup_but_still_does_for_a_delivery(): void
+    public function test_pos_never_creates_a_store_pickup_and_always_needs_the_address(): void
     {
         [$merchant, $owner] = $this->merchantOnTheNewRule();
         foreach (['pos', 'inventory'] as $feature) {
@@ -65,16 +65,14 @@ class StorePickupTest extends TestCase
         }
         $unit = $this->actingAs($owner)->postJson('/api/v1/inventory/products', ['name' => 'Telur 1 kg', 'sku' => 'EGG-1',
             'units' => [['unit_label' => 'kg', 'conversion_to_base' => 1, 'selling_price' => 30000, 'is_default' => true]]])->assertCreated()->json('data.units.0.id');
-        $sale = ['type' => 'delivery', 'items' => [['product_unit_id' => $unit, 'qty' => 1]], 'payment_method' => 'transfer', 'customer_name' => 'Ibu Demo'];
-        Http::fake();
+        $sale = ['type' => 'delivery', 'items' => [['product_unit_id' => $unit, 'qty' => 1]], 'payment_method' => 'transfer', 'customer_name' => 'Ibu Demo',
+            'fulfilment' => 'pickup'];
 
-        $orderId = $this->actingAs($owner)->postJson('/api/v1/pos/transactions', $sale + ['fulfilment' => 'pickup'])->assertCreated()->json('data.delivery_order_id');
-        $order = DeliveryOrder::withoutGlobalScopes()->find($orderId);
-        $this->assertSame(['pickup', 'Ambil di toko', null], [$order->fulfilment, $order->delivery_address, $order->delivery_latitude]);
-        Http::assertNothingSent(); // no geocoding for a pickup
-
-        $this->actingAs($owner)->postJson('/api/v1/pos/transactions', $sale + ['fulfilment' => 'delivery'])
-            ->assertStatus(422)->assertJsonValidationErrors('delivery_address');
+        $this->actingAs($owner)->postJson('/api/v1/pos/transactions', $sale)->assertStatus(422)->assertJsonValidationErrors('delivery_address');
+        $orderId = $this->actingAs($owner)->postJson('/api/v1/pos/transactions', $sale + ['delivery_address' => 'Jl. Contoh 2, Bandung',
+            'delivery_latitude' => -6.92, 'delivery_longitude' => 107.62])->assertCreated()->json('data.delivery_order_id');
+        $this->assertSame('delivery', DeliveryOrder::withoutGlobalScopes()->find($orderId)->fulfilment);
+        $this->assertSame(0, \Illuminate\Support\Facades\DB::table('order_fulfilment_changes')->count());
     }
 
     public function test_store_pickups_are_never_routed_or_assigned_but_stay_in_the_orders_list(): void

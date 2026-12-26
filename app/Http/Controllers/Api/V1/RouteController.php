@@ -13,6 +13,7 @@ use App\Models\RouteSequenceChange;
 use App\Models\RouteStop;
 use App\Services\Billing\OrderFulfilment;
 use App\Services\OrderService;
+use App\Services\Orders\OrderDriverLog;
 use App\Services\RoutingEngine\AssignmentOptimizer;
 use App\Services\RoutingEngine\RouteChangedException;
 use App\Services\RoutingEngine\RoutingEngineService;
@@ -102,9 +103,9 @@ class RouteController extends Controller
 
         $orderIds = RouteStop::where('route_id', $route->id)->pluck('order_id');
 
-        DeliveryOrder::whereIn('id', $orderIds)
-            ->whereNotIn('status', ['delivered', 'failed', 'cancelled'])
-            ->update(['status' => 'pending', 'driver_id' => null, 'assigned_at' => null, 'route_sequence' => null]);
+        $open = DeliveryOrder::whereIn('id', $orderIds)->whereNotIn('status', ['delivered', 'failed', 'cancelled']);
+        OrderDriverLog::releasedMany((clone $open)->get(['id', 'merchant_id', 'driver_id']), 'route');
+        $open->update(['status' => 'pending', 'driver_id' => null, 'assigned_at' => null, 'route_sequence' => null]);
 
         $route->delete();
 
@@ -476,6 +477,7 @@ class RouteController extends Controller
         $asgmtId = $stop->route_assignment_id;
         $seq     = $stop->stop_sequence;
 
+        OrderDriverLog::releasedMany(DeliveryOrder::where('id', $stop->order_id)->get(['id', 'merchant_id', 'driver_id']), 'route');
         DeliveryOrder::where('id', $stop->order_id)
             ->update(['status' => 'pending', 'driver_id' => null, 'route_sequence' => null]);
 

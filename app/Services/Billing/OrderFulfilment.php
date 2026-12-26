@@ -14,8 +14,8 @@ use Illuminate\Validation\ValidationException;
 
 /**
  * Whether an order was taken to the customer (delivery) or picked up at the store (pickup). Pickups are not part of the
- * 5% on every delivery order. Every order before pricing v2, and every chat order, starts as delivery. Merchants on the
- * new rule choose it in POS (no preselection); an admin can change it. Every choice and change is logged
+ * 5% on every delivery order. Every order starts as delivery (POS, chat and admin orders alike); an admin can change it
+ * on the order. Every choice and change is logged
  * (order_fulfilment_changes) with who and when, and an order that is in an issued or paid invoice is locked.
  *
  * A store pickup is never routed, assigned to a driver or shown in the driver app, and gets no WhatsApp delivery
@@ -26,11 +26,14 @@ class OrderFulfilment
 {
     public const VALUES = [DeliveryOrder::FULFILMENT_DELIVERY, DeliveryOrder::FULFILMENT_PICKUP];
 
+    /** POS sales in the store (walk-in) for a merchant on the new rule: hidden unless Hontal turns this on */
+    public const WALK_IN_FEATURE = 'pos_walk_in';
+
     /**
      * A merchant on the new rule: it has a revenue-share agreement on every delivery order that is not over (draft
-     * included, so the cashier already chooses during onboarding). Merchants on the old rule keep their POS as it is.
+     * included, so it applies from onboarding). Merchants on the old rule keep their POS and orders as they are.
      */
-    public static function requiresChoice(int $merchantId): bool
+    public static function onAllDeliveryRule(int $merchantId): bool
     {
         $today = CarbonImmutable::now(CommissionCalculator::timezone($merchantId))->toDateString();
 
@@ -45,12 +48,6 @@ class OrderFulfilment
     {
         return DB::table('billing_invoice_lines as l')->join('billing_invoices as i', 'i.id', '=', 'l.invoice_id')
             ->where('l.order_id', $orderId)->where('i.status', '!=', 'void')->value('i.number');
-    }
-
-    /** The cashier's choice when the order is created in POS */
-    public static function recordChoice(DeliveryOrder $order, User $user): void
-    {
-        self::log($order, null, $order->fulfilment ?? DeliveryOrder::FULFILMENT_DELIVERY, 'pos', $user);
     }
 
     public function __construct(private readonly OrderService $orders) {}

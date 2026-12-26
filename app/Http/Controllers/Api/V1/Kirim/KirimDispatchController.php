@@ -9,6 +9,7 @@ use App\Models\PlatformSetting;
 use App\Models\PooledRoute;
 use App\Models\PooledStop;
 use App\Models\DeliveryOrder;
+use App\Services\Orders\OrderDriverLog;
 use App\Models\RouteStop;
 use App\Models\Scopes\MerchantScope;
 use App\Services\KirimBatchService;
@@ -361,6 +362,7 @@ class KirimDispatchController extends Controller
 
             // Write driver_id + route_sequence on each order so the merchant's
             // klotter page, live map, and driver app can query them normally.
+            $before = DeliveryOrder::withoutGlobalScope(MerchantScope::class)->whereIn('id', $orders->pluck('id'))->get(['id', 'merchant_id', 'driver_id']);
             DeliveryOrder::withoutGlobalScope(MerchantScope::class)
                 ->whereIn('id', $orders->pluck('id'))
                 ->update([
@@ -368,6 +370,7 @@ class KirimDispatchController extends Controller
                     'assigned_at' => now(),
                     'driver_id'   => $driver->id,
                 ]);
+            OrderDriverLog::assignedMany($before, (int) $driver->id, 'kirim');
 
             // Individual route_sequence per order (can't be done in one bulk update)
             foreach ($orderSeqMap as $orderId => $seq) {
@@ -636,6 +639,7 @@ class KirimDispatchController extends Controller
 
             // Return all orders to pending with no driver assignment
             if ($allOrderIds->isNotEmpty()) {
+                OrderDriverLog::releasedMany(DeliveryOrder::withoutGlobalScope(MerchantScope::class)->whereIn('id', $allOrderIds)->get(['id', 'merchant_id', 'driver_id']), 'kirim');
                 DeliveryOrder::withoutGlobalScope(MerchantScope::class)
                     ->whereIn('id', $allOrderIds)
                     ->update(['status' => 'pending', 'driver_id' => null, 'assigned_at' => null]);
