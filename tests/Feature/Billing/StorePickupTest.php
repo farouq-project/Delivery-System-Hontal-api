@@ -100,13 +100,22 @@ class StorePickupTest extends TestCase
         $this->assertSame('pickup', $row['fulfilment']);
     }
 
-    public function test_an_assigned_order_changed_to_pickup_leaves_the_route_and_the_later_stops_move_up(): void
+    public function test_an_order_with_a_driver_must_be_taken_back_first_then_it_leaves_the_route_and_the_later_stops_move_up(): void
     {
         [$merchant, $owner] = $this->merchantOnTheNewRule();
         [$route, , $driverUser, [$first, $second, $third]] = $this->route($merchant, 3);
 
+        // Given to a driver: refused, also through the API directly
+        $this->actingAs($owner)->patchJson("/api/v1/orders/{$second->id}/fulfilment", ['fulfilment' => 'pickup'])->assertStatus(422)
+            ->assertJsonFragment(['fulfilment' => [OrderFulfilment::MSG_HAS_DRIVER]]);
+        $this->actingAs($owner)->getJson("/api/v1/orders/{$second->id}/fulfilment")->assertJsonPath('data.pickup_lock', 'driver')
+            ->assertJsonPath('data.can_release_driver', true);
+
+        // Taken back with the existing "Lepas driver": out of the route, the later stops move up; then it can be changed
+        $this->actingAs($owner)->postJson("/api/v1/orders/{$second->id}/unassign")->assertOk();
         $this->actingAs($owner)->patchJson("/api/v1/orders/{$second->id}/fulfilment", ['fulfilment' => 'pickup'])->assertOk()
-            ->assertJsonPath('data.fulfilment', 'pickup')->assertJsonPath('data.has_driver', false);
+            ->assertJsonPath('data.fulfilment', 'pickup')->assertJsonPath('data.has_driver', false)
+            ->assertJsonPath('data.history.0.previous_driver', 'Asep');
 
         $second = $second->fresh();
         $this->assertSame(['pending', null, null], [$second->status, $second->driver_id, $second->route_sequence]);
@@ -117,10 +126,11 @@ class StorePickupTest extends TestCase
         $this->assertSame(2, $route->fresh()->total_stops);
         $this->assertSame([$first->id, $third->id], array_column($this->actingAs($driverUser)->getJson('/api/v1/driver/today')->assertOk()->json('data.stops'), 'order_id'));
 
-        // A delivered order keeps its place in the route's history; only the flag changes
+        // A delivered order cannot be changed any more
         $first->forceFill(['status' => 'delivered', 'delivered_at' => now()])->save();
-        app(OrderFulfilment::class)->change($first, 'pickup', $owner);
-        $this->assertSame(['delivered', 1], [$first->fresh()->status, RouteStop::where('order_id', $first->id)->value('stop_sequence')]);
+        $this->actingAs($owner)->patchJson("/api/v1/orders/{$first->id}/fulfilment", ['fulfilment' => 'pickup'])->assertStatus(422)
+            ->assertJsonFragment(['fulfilment' => [OrderFulfilment::MSG_FINISHED]]);
+        $this->assertSame(['delivery', 1], [$first->fresh()->fulfilment, RouteStop::where('order_id', $first->id)->value('stop_sequence')]);
     }
 
     public function test_a_store_pickup_never_gets_a_whatsapp_delivery_message(): void
@@ -144,7 +154,8 @@ class StorePickupTest extends TestCase
         // An order on its way changed to pickup: it leaves the route, and finishing it sends nothing either
         [, , , [$onTheWay]] = $this->route($merchant, 1);
         $onTheWay->forceFill(['customer_phone' => '0812-0000-9999'])->save();
-        app(OrderFulfilment::class)->change($onTheWay, 'pickup', $owner);
+        $this->actingAs($owner)->postJson("/api/v1/orders/{$onTheWay->id}/unassign")->assertOk();
+        app(OrderFulfilment::class)->change($onTheWay->fresh(), 'pickup', $owner);
         app(OrderService::class)->transition($onTheWay->fresh(), 'delivered', $owner);
 
         $this->assertCount(1, $messages());

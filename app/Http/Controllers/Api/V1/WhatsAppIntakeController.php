@@ -115,6 +115,7 @@ class WhatsAppIntakeController extends Controller
     {
         abort_unless((int) $conversation->merchant_id === $this->merchantId($request), 404);
         $conversation->markHandled();
+        $this->engine->adminHandled($conversation); // a chat order waiting for the admin lets go
         return response()->json(null, 204);
     }
 

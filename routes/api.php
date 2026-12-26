@@ -698,6 +698,7 @@ Route::prefix('v1')->group(function () {
         Route::patch('status',                  [DriverAppController::class, 'updateStatus']);
         Route::post('stops/{stopId}/deliver',         [DriverAppController::class, 'deliver']);
         Route::post('stops/{stopId}/fail',            [DriverAppController::class, 'fail']);
+        Route::post('depart',                         [DriverAppController::class, 'depart']);
         // Kirim pooled route stops
         Route::post('pooled-stops/{stopId}/complete', [DriverAppController::class, 'completePooledStop']);
         Route::post('pooled-stops/{stopId}/fail',     [DriverAppController::class, 'failPooledStop']);

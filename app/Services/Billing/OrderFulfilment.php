@@ -52,6 +52,50 @@ class OrderFulfilment
 
     public function __construct(private readonly OrderService $orders) {}
 
+    public const MSG_HAS_DRIVER = 'Order sudah diberikan ke driver. Lepas driver dulu untuk mengubah.';
+
+    public const MSG_DEPARTED = 'Driver sudah berangkat dengan order ini, jadi driver tidak bisa dilepas lagi.';
+
+    public const MSG_FINISHED = 'Order sudah terkirim atau selesai, jadi tidak bisa diubah lagi.';
+
+    /**
+     * Why an order on the new rule cannot be marked "ambil di toko" now (null = it can): in an issued invoice, given to a
+     * driver (take the driver back first), the driver already left with it, or finished.
+     */
+    public static function pickupLock(DeliveryOrder $order): ?string
+    {
+        return match (true) {
+            self::lockingInvoice($order->id) !== null => 'invoice',
+            in_array($order->status, ['delivered', 'failed', 'cancelled'], true) => 'finished',
+            $order->status === 'in_progress' => 'departed',
+            $order->driver_id !== null || $order->status === 'assigned' => 'driver',
+            $order->status !== 'pending' => 'finished',
+            default => null,
+        };
+    }
+
+    /** New rule: a driver can only be taken back before "berangkat", and never from a finished order */
+    public static function assertReleasable(DeliveryOrder $order): void
+    {
+        if (!self::onAllDeliveryRule((int) $order->merchant_id)) {
+            return; // the old rule: as before
+        }
+        if ($order->status === 'in_progress') {
+            throw ValidationException::withMessages(['order' => "{$order->order_number}: " . self::MSG_DEPARTED]);
+        }
+        if (in_array($order->status, ['delivered', 'failed', 'cancelled'], true)) {
+            throw ValidationException::withMessages(['order' => "{$order->order_number}: " . self::MSG_FINISHED]);
+        }
+    }
+
+    /** The driver the order last had (from the driver log), for the record of a change to "ambil di toko" */
+    private static function lastDriver(DeliveryOrder $order): ?int
+    {
+        return $order->driver_id ? (int) $order->driver_id
+            : (DB::table('order_driver_events')->where('order_id', $order->id)->whereNotNull('previous_driver_id')->orderByDesc('id')->value('previous_driver_id')
+                ?? DB::table('order_driver_events')->where('order_id', $order->id)->whereNotNull('driver_id')->orderByDesc('id')->value('driver_id'));
+    }
+
     /** Refuses to route or assign a store pickup */
     public static function assertDeliverable(DeliveryOrder $order): void
     {
@@ -74,12 +118,20 @@ class OrderFulfilment
             if ($to === DeliveryOrder::FULFILMENT_PICKUP && $order->delivery_type === 'hontal_kirim') {
                 throw ValidationException::withMessages(['fulfilment' => 'A Hontal Kirim order is always delivered.']);
             }
+            $newRule = self::onAllDeliveryRule((int) $order->merchant_id);
             $from = $order->fulfilment ?? DeliveryOrder::FULFILMENT_DELIVERY;
+            if ($to === DeliveryOrder::FULFILMENT_PICKUP && $from !== $to && $newRule && ($lock = self::pickupLock($order))) {
+                // The new rule: only an order without a driver that has not left or finished
+                throw ValidationException::withMessages(['fulfilment' => match ($lock) {
+                    'departed' => self::MSG_DEPARTED, 'driver' => self::MSG_HAS_DRIVER, default => self::MSG_FINISHED,
+                }]);
+            }
             if ($from !== $to) {
+                $previous = $to === DeliveryOrder::FULFILMENT_PICKUP ? self::lastDriver($order) : null;
                 $order->forceFill(['fulfilment' => $to])->save();
-                self::log($order, $from, $to, 'admin', $user);
-                if ($to === DeliveryOrder::FULFILMENT_PICKUP) {
-                    $this->leaveRoute($order, $user);
+                self::log($order, $from, $to, 'admin', $user, $previous);
+                if ($to === DeliveryOrder::FULFILMENT_PICKUP && !$newRule) {
+                    $this->leaveRoute($order, $user); // the old rule as it was; the new rule never gets here with a driver
                 }
             }
 
@@ -118,18 +170,20 @@ class OrderFulfilment
     public static function history(int $orderId): array
     {
         return DB::table('order_fulfilment_changes as c')->leftJoin('users as u', 'u.id', '=', 'c.user_id')
+            ->leftJoin('drivers as d', 'd.id', '=', 'c.previous_driver_id')
             ->where('c.order_id', $orderId)->orderByDesc('c.id')
-            ->get(['c.from_value', 'c.to_value', 'c.source', 'c.created_at', 'u.name as user'])
+            ->get(['c.from_value', 'c.to_value', 'c.source', 'c.created_at', 'u.name as user', 'd.driver_name as previous_driver'])
             ->map(fn ($c) => ['from' => $c->from_value, 'to' => $c->to_value, 'source' => $c->source, 'user' => $c->user,
+                'previous_driver' => $c->previous_driver,
                 'at' => CarbonImmutable::parse($c->created_at, config('app.timezone'))->toIso8601String()])
             ->all();
     }
 
-    private static function log(DeliveryOrder $order, ?string $from, string $to, string $source, ?User $user): void
+    private static function log(DeliveryOrder $order, ?string $from, string $to, string $source, ?User $user, ?int $previousDriver = null): void
     {
         DB::table('order_fulfilment_changes')->insert([
             'merchant_id' => $order->merchant_id, 'order_id' => $order->id, 'from_value' => $from, 'to_value' => $to,
-            'source' => $source, 'user_id' => $user?->id, 'created_at' => now(),
+            'source' => $source, 'user_id' => $user?->id, 'previous_driver_id' => $previousDriver, 'created_at' => now(),
         ]);
     }
 }

@@ -39,11 +39,19 @@ class OrderFulfilmentController extends Controller
 
     private function payload(DeliveryOrder $order): array
     {
+        $newRule = OrderFulfilment::onAllDeliveryRule((int) $order->merchant_id);
+        $lock = $newRule ? OrderFulfilment::pickupLock($order) : (OrderFulfilment::lockingInvoice($order->id) ? 'invoice' : null);
+
         return [
             'order_id'   => $order->id,
             'fulfilment' => $order->fulfilment ?? DeliveryOrder::FULFILMENT_DELIVERY,
+            'status'     => $order->status,
             'has_driver' => $order->driver_id !== null,
+            'driver'     => $order->driver_id ? \App\Models\Driver::withoutGlobalScopes()->whereKey($order->driver_id)->value('driver_name') : null,
             'locked_by_invoice' => OrderFulfilment::lockingInvoice($order->id),
+            // Why "ambil di toko" cannot be chosen now (new rule): invoice, driver (take it back first), departed, finished
+            'pickup_lock' => ($order->fulfilment ?? 'delivery') === DeliveryOrder::FULFILMENT_PICKUP ? null : $lock,
+            'can_release_driver' => $order->driver_id !== null && $order->status === 'assigned',
             'history'    => OrderFulfilment::history($order->id),
         ];
     }

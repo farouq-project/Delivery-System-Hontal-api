@@ -59,6 +59,12 @@ class IntakeReplies
         return $this->text('ask_quantity', ['produk' => $item]);
     }
 
+    /** A product the shop does not have; the list of what it has follows */
+    public function notAvailable(string $items): string
+    {
+        return $this->text('not_available', ['produk' => $items]);
+    }
+
     public function askSavedAddress(string $address): string
     {
         return $this->text('ask_saved_address', ['alamat' => $address]);

@@ -43,7 +43,7 @@ class OrderController extends Controller
 
         $query = DeliveryOrder::with(['driver:id,driver_name,last_seen', 'customer:id,customer_name,vip_level'])
             ->where('merchant_id', $merchantId)
-            ->when($request->status,         fn($q, $s) => $q->where('status', $s))
+            ->when($request->status,         fn($q, $s) => str_contains($s, ',') ? $q->whereIn('status', explode(',', $s)) : $q->where('status', $s))
             ->when($request->driver_id,      fn($q, $d) => $q->where('driver_id', $d))
             ->when($request->date,           fn($q, $d) => $q->where('requested_delivery_date', $d))
             ->when($request->date_from,      fn($q, $d) => $q->where('requested_delivery_date', '>=', $d))
@@ -349,6 +349,7 @@ class OrderController extends Controller
             ->whereNotNull('driver_id')
             ->whereNotIn('status', ['delivered', 'failed', 'cancelled'])
             ->get();
+        $orders->each(fn ($o) => OrderFulfilment::assertReleasable($o)); // new rule: not once the driver has left; all or nothing
 
         foreach ($orders as $order) {
             $previousDriverId = $order->driver_id;
@@ -452,9 +453,13 @@ class OrderController extends Controller
                 if ($stop) {
                     $route = $stop->route;
                     $stop->delete();
-                    RouteStop::where('route_assignment_id', $stop->route_assignment_id)
-                        ->where('stop_sequence', '>', $stop->stop_sequence)
-                        ->decrement('stop_sequence');
+                    // the later stops move up one place, lowest first (the stop number is unique), and their orders' route order with them
+                    RouteStop::where('route_assignment_id', $stop->route_assignment_id)->where('stop_sequence', '>', $stop->stop_sequence)
+                        ->orderBy('stop_sequence')->get(['id', 'order_id', 'stop_sequence'])
+                        ->each(function (RouteStop $s) {
+                            RouteStop::whereKey($s->id)->update(['stop_sequence' => $s->stop_sequence - 1]);
+                            DeliveryOrder::withoutGlobalScopes()->whereKey($s->order_id)->whereNotNull('route_sequence')->update(['route_sequence' => $s->stop_sequence - 1]);
+                        });
                     $route?->decrement('total_stops');
                 }
 
@@ -685,6 +690,9 @@ class OrderController extends Controller
     private function assignDriver(DeliveryOrder $order, int $driverId, $user): void
     {
         OrderFulfilment::assertDeliverable($order);
+        if ($order->driver_id && (int) $order->driver_id !== $driverId) {
+            OrderFulfilment::assertReleasable($order); // new rule: another driver only before the first one left
+        }
         $existingStop = RouteStop::where('order_id', $order->id)->first();
         if ($existingStop) {
             $route = $existingStop->route;

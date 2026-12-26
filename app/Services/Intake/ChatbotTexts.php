@@ -42,6 +42,8 @@ final class ChatbotTexts
             'default' => 'Harganya ya kak 😊'],
         'catalogue_stock' => ['group' => 'Produk', 'label' => 'Judul daftar stok', 'hint' => 'Di atas daftar stok ("galon ready?").',
             'default' => 'Stoknya ya kak 😊'],
+        'not_available' => ['group' => 'Produk', 'label' => 'Barang tidak tersedia', 'hint' => 'Saat pelanggan memesan barang yang tidak ada di katalog. Di bawahnya bot menampilkan produk yang tersedia.',
+            'default' => 'Maaf kak, {produk} belum tersedia 🙏', 'vars' => ['produk' => 'barang yang diminta'], 'required' => ['produk']],
         'ask_which' => ['optional' => true, 'default_on' => true, 'off' => 'Setelah daftar produk bot tidak menanyakan mau pesan yang mana.', 'group' => 'Produk', 'label' => 'Setelah daftar produk', 'hint' => 'Di bawah daftar produk, bila pelanggan belum memesan apa pun.',
             'default' => 'Mau pesan yang mana kak? Tulis nama barang dan jumlahnya ya 😊'],
 

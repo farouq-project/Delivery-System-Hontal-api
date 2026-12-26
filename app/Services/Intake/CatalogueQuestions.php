@@ -20,6 +20,7 @@ final class CatalogueQuestions
         'stock' => 'stok', 'stoknya' => 'stok', 'stocknya' => 'stok', 'rdy' => 'ready', 'redy' => 'ready', 'redi' => 'ready', 'readi' => 'ready',
         'aja' => 'saja', 'aj' => 'saja', 'ap' => 'apa', 'brg' => 'barang', 'brang' => 'barang', 'barangnya' => 'barang',
         'prduk' => 'produk', 'produknya' => 'produk', 'jualan' => 'jual', 'dijual' => 'jual', 'jualannya' => 'jual',
+        'emag' => 'emang', 'emg' => 'emang', 'mang' => 'emang',
         'pricelist' => 'katalog', 'katalognya' => 'katalog', 'menunya' => 'menu', 'msh' => 'masih', 'tersedia' => 'ready',
     ];
 

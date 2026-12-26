@@ -210,29 +210,34 @@ class PricingV2BillingTest extends TestCase
     public function test_a_fulfilment_change_is_logged_and_locked_once_the_order_is_in_an_invoice(): void
     {
         $a = $this->agreement();
-        $order = $this->order($this->customer(), '2027-01-10', set: ['driver_id' => null]);
+        $order = $this->order($this->customer(), '2027-01-10', status: 'pending', set: ['driver_id' => null]); // not given to a driver yet
         $this->assertSame('delivery', $order->fulfilment);
 
         $this->actingAs($this->owner)->patchJson("/api/v1/orders/{$order->id}/fulfilment", ['fulfilment' => 'pickup'])->assertOk()
             ->assertJsonPath('data.fulfilment', 'pickup')->assertJsonPath('data.history.0.from', 'delivery')
             ->assertJsonPath('data.history.0.to', 'pickup')->assertJsonPath('data.history.0.source', 'admin')
             ->assertJsonPath('data.history.0.user', $this->owner->name);
+        DB::table('delivery_orders')->where('id', $order->id)->update(['status' => 'delivered', 'delivered_at' => '2027-01-10 11:00:00']); // collected
         $this->assertSame('picked_up', collect($this->preview($a)['lines'])->firstWhere('order_id', $order->id)['reason']);
         $this->actingAs($this->owner)->patchJson("/api/v1/orders/{$order->id}/fulfilment", ['fulfilment' => 'delivery'])->assertOk()->assertJsonCount(2, 'data.history');
+        $this->actingAs($this->owner)->patchJson("/api/v1/orders/{$order->id}/fulfilment", ['fulfilment' => 'pickup'])->assertStatus(422); // finished: no more pickup
 
         $driverUser = User::factory()->create(['role' => 'driver', 'merchant_id' => $this->shop->id]);
         $this->actingAs($driverUser)->patchJson("/api/v1/orders/{$order->id}/fulfilment", ['fulfilment' => 'pickup'])->assertForbidden();
         $kirim = $this->order($this->customer(), '2027-01-11', set: ['delivery_type' => 'hontal_kirim']);
         $this->actingAs($this->owner)->patchJson("/api/v1/orders/{$kirim->id}/fulfilment", ['fulfilment' => 'pickup'])->assertStatus(422);
 
+        $pending = $this->order($this->customer(), '2027-01-12', status: 'pending', set: ['driver_id' => null]);
+        $this->actingAs($this->owner)->patchJson("/api/v1/orders/{$pending->id}/fulfilment", ['fulfilment' => 'pickup'])->assertOk();
+        DB::table('delivery_orders')->where('id', $pending->id)->update(['status' => 'delivered', 'delivered_at' => '2027-01-12 11:00:00']);
         $invoice = $this->actingAs($this->admin)->postJson("/api/v1/admin/billing/agreements/{$a->id}/invoices", ['month' => '2027-01'])->assertCreated()->json('data');
-        $this->actingAs($this->owner)->patchJson("/api/v1/orders/{$order->id}/fulfilment", ['fulfilment' => 'pickup'])->assertStatus(422)
+        $this->actingAs($this->owner)->patchJson("/api/v1/orders/{$pending->id}/fulfilment", ['fulfilment' => 'delivery'])->assertStatus(422)
             ->assertJsonFragment(['fulfilment' => ["This order is in invoice {$invoice['number']}; it can no longer be changed."]]);
-        $this->actingAs($this->owner)->getJson("/api/v1/orders/{$order->id}/fulfilment")->assertJsonPath('data.locked_by_invoice', $invoice['number']);
-        $this->assertSame('delivery', $order->fresh()->fulfilment);
+        $this->actingAs($this->owner)->getJson("/api/v1/orders/{$pending->id}/fulfilment")->assertJsonPath('data.locked_by_invoice', $invoice['number']);
+        $this->assertSame('pickup', $pending->fresh()->fulfilment);
 
-        $this->actingAs($this->admin)->postJson("/api/v1/admin/billing/invoices/{$invoice['id']}/void", ['reason' => 'Order was a pickup'])->assertOk();
-        $this->actingAs($this->owner)->patchJson("/api/v1/orders/{$order->id}/fulfilment", ['fulfilment' => 'pickup'])->assertOk();
+        $this->actingAs($this->admin)->postJson("/api/v1/admin/billing/invoices/{$invoice['id']}/void", ['reason' => 'Order was delivered after all'])->assertOk();
+        $this->actingAs($this->owner)->patchJson("/api/v1/orders/{$pending->id}/fulfilment", ['fulfilment' => 'delivery'])->assertOk();
     }
 
     public function test_pos_on_the_new_rule_is_delivery_only_unless_hontal_turns_on_in_store_sales(): void

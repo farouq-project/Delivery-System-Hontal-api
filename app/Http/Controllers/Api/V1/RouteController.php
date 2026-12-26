@@ -104,6 +104,7 @@ class RouteController extends Controller
         $orderIds = RouteStop::where('route_id', $route->id)->pluck('order_id');
 
         $open = DeliveryOrder::whereIn('id', $orderIds)->whereNotIn('status', ['delivered', 'failed', 'cancelled']);
+        (clone $open)->get()->each(fn ($o) => OrderFulfilment::assertReleasable($o)); // new rule: not once a driver has left
         OrderDriverLog::releasedMany((clone $open)->get(['id', 'merchant_id', 'driver_id']), 'route');
         $open->update(['status' => 'pending', 'driver_id' => null, 'assigned_at' => null, 'route_sequence' => null]);
 
@@ -411,6 +412,9 @@ class RouteController extends Controller
     private function assignOrderToDriver(Request $request, DeliveryOrder $order, Driver $driver): Route
     {
         OrderFulfilment::assertDeliverable($order);
+        if ($order->driver_id && (int) $order->driver_id !== (int) $driver->id) {
+            OrderFulfilment::assertReleasable($order);
+        }
         $routeDate = $order->requested_delivery_date ?? now()->format('Y-m-d');
 
         $route = Route::firstOrCreate(
@@ -477,6 +481,9 @@ class RouteController extends Controller
         $asgmtId = $stop->route_assignment_id;
         $seq     = $stop->stop_sequence;
 
+        if ($stopOrder = DeliveryOrder::find($stop->order_id)) {
+            OrderFulfilment::assertReleasable($stopOrder); // new rule: not once the driver has left, nor a finished order
+        }
         OrderDriverLog::releasedMany(DeliveryOrder::where('id', $stop->order_id)->get(['id', 'merchant_id', 'driver_id']), 'route');
         DeliveryOrder::where('id', $stop->order_id)
             ->update(['status' => 'pending', 'driver_id' => null, 'route_sequence' => null]);

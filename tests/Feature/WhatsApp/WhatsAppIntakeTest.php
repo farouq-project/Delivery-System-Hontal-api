@@ -418,28 +418,58 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame($calls, count($this->ai->calls));
     }
 
-    public function test_an_item_without_a_catalogue_price_waits_silently_for_the_admins_price_and_the_bot_carries_on(): void
+    public function test_a_product_that_is_not_in_the_catalogue_is_not_available_and_never_waits_for_the_admin(): void
     {
+        // 26 Dec: "Sate" at a shop without sate was asked a quantity, then waited for an admin price, then went on
         [, $owner] = $this->shop();
-        $this->say('ada le minerale galon?');
-        $this->ai->will($this->items(['catalogue_id' => null, 'text' => 'le minerale galon', 'quantity' => 2], ['catalogue_id' => 999999, 'text' => 'gas', 'quantity' => 1]));
+        $this->say('Sate');
+        $this->ai->will($this->items(['catalogue_id' => null, 'text' => 'Sate', 'quantity' => null]));
         $this->startOrder($owner);
+
+        $reply = $this->lastBot();
+        $this->assertStringContainsString('Maaf kak, Sate belum tersedia 🙏', $reply);
+        $this->assertStringContainsString('• Aqua Galon 19L (galon) — Rp 20.000', $reply); // what the shop has
+        $this->assertStringContainsString('Mau pesan yang mana kak?', $reply);
+        $this->assertStringNotContainsString('berapa jumlahnya', implode("\n", $this->bot()));
+        $intake = $this->intake();
+        $this->assertSame(['collecting', 'items', []], [$intake->status, $intake->pending_question, $intake->items]);
+        $this->assertCount(0, $this->alerts('intake_price'));
+
+        // An id outside the catalogue is not trusted either; a product the shop has, ordered with it, goes on as usual
+        $this->ai->will($this->items(['catalogue_id' => 999999, 'text' => 'gas melon', 'quantity' => 1], ['catalogue_id' => $this->galon, 'text' => 'galon', 'quantity' => 2]));
+        $this->say('gas melon 1, galon 2');
+        $this->assertStringContainsString('Maaf kak, gas melon belum tersedia', implode("\n", $this->bot()));
+        $this->assertSame([$this->galon], array_column($this->intake()->items, 'catalogue_id'));
+        $this->assertNotSame('awaiting_admin', $this->intake()->status);
+        $this->assertCount(0, $this->alerts('intake_price'));
+    }
+
+    public function test_a_catalogue_product_without_a_price_waits_silently_for_the_admins_price_and_the_bot_carries_on(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $lemin = $this->product($merchant, 'Le Minerale Galon', 'galon', 0);
+        $bright = $this->product($merchant, 'Bright Gas', 'tabung', 0);
+        $this->say('halo kak');
+        $this->startOrder($owner);
+        $greeted = count($this->bot());
+        $this->ai->will($this->items(['catalogue_id' => $lemin, 'text' => 'le minerale galon', 'quantity' => 2], ['catalogue_id' => $bright, 'text' => 'bright gas', 'quantity' => 1]));
+        $this->say('le minerale galon 2, bright gas 1');
 
         // The prices come before the address, so the admin is asked at once; the customer gets no reply yet
         $intake = $this->intake();
         $this->assertSame(['awaiting_admin', 'price'], [$intake->status, $intake->admin_reason]);
-        $this->assertSame([null, null], array_column($intake->items, 'unit_price')); // an id outside the catalogue is not trusted either
-        $this->assertSame([], $this->bot()); // no "admin kami yang lanjut bantu", not even the greeting
+        $this->assertSame([null, null], array_column($intake->items, 'unit_price'));
+        $this->assertCount($greeted, $this->bot()); // no "admin kami yang lanjut bantu", no quantity or price question
         $this->assertCount(1, $this->alerts('intake_price'));
         $this->assertSame(WaMessage::BOT_UNKNOWN, $this->lastInbound()->attention_reason); // the 5- and 30-minute reminders
         $this->ai->will(['intent' => 'smalltalk']);
         $this->say('kak?');
-        $this->assertSame([], $this->bot()); // still with the admin: no "masih dicek" either
+        $this->assertCount($greeted, $this->bot()); // still with the admin: no "masih dicek" either
         $this->assertSame('awaiting_admin', $this->intake()->status); // never paused: no Resume needed
 
         $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/prices", ['prices' => [0 => 0]])->assertStatus(422);
         $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/prices", ['prices' => [0 => 19000, 1 => 23000]])->assertOk();
-        $this->assertStringContainsString('Le Minerale Galon × 2 — Rp 38.000', $this->lastBot());
+        $this->assertStringContainsString('Le Minerale (galon) × 2 — Rp 38.000', $this->lastBot());
         $this->assertStringContainsString("Total Rp 61.000 ya kak.\n\nMau dikirim ke alamat mana kak?", $this->lastBot());
         $this->assertSame(0, WaMessage::withoutGlobalScope(MerchantScope::class)->where('attention_reason', WaMessage::BOT_UNKNOWN)->whereNull('resolved_at')->count()); // the admin acted: no more reminders
         $this->worker(6 * 60);
@@ -450,7 +480,7 @@ class WhatsAppIntakeTest extends TestCase
         $this->ai->will(['intent' => 'order', 'customer_name' => 'Rina']);
         $this->say('Rina');
         $this->assertSame('awaiting_confirmation', $this->intake()->status);
-        $this->assertStringContainsString('Le Minerale Galon × 2 — Rp 38.000', $this->lastBot()); // a clean name, not the raw words
+        $this->assertStringContainsString('Le Minerale (galon) × 2 — Rp 38.000', $this->lastBot()); // the catalogue name, not the raw words
         $this->assertStringContainsString('Total: Rp 61.000', $this->lastBot());
         $this->assertSame(['admin', 'admin'], array_column($this->intake()->items, 'price_source'));
     }
@@ -988,9 +1018,11 @@ class WhatsAppIntakeTest extends TestCase
         $this->assertSame(['typing', 'message', 'typing', 'message'], $calls()); // answered: "typing…" first
     }
 
-    public function test_unknown_items_get_a_clean_label_wait_for_the_admins_price_and_can_be_saved_as_products(): void
+    public function test_at_a_shop_without_a_catalogue_unknown_items_get_a_clean_label_wait_for_the_admins_price_and_can_be_saved_as_products(): void
     {
         [$merchant, $owner] = $this->shop(['intake_transfer_enabled' => true, 'intake_bank_details' => 'BCA 1']);
+        DB::table('product_units')->where('merchant_id', $merchant->id)->delete(); // no catalogue yet: the bot cannot know what is sold
+        DB::table('products')->where('merchant_id', $merchant->id)->delete();
         Customer::create(['ulid' => (string) Str::ulid(), 'merchant_id' => $merchant->id, 'customer_name' => 'Bu Sari', 'phone' => '081200001234',
             'default_address' => 'Jl. Mawar 3', 'default_latitude' => -6.912, 'default_longitude' => 107.695]);
         $this->say('telur omega 2 tray');
@@ -1015,6 +1047,25 @@ class WhatsAppIntakeTest extends TestCase
             ->where('p.name', 'Telur Omega')->first(['u.id', 'u.unit_label', 'u.selling_price']);
         $this->assertSame(['tray', 58000.0], [$unit->unit_label, (float) $unit->selling_price]);
         $this->assertSame($unit->id, $this->intake()->items[0]['catalogue_id']); // known to the bot next time
+    }
+
+    public function test_mark_handled_lets_a_chat_order_that_waits_for_the_admin_go_and_the_bot_does_not_resume_by_itself(): void
+    {
+        [$merchant, $owner] = $this->shop();
+        $free = $this->product($merchant, 'Galon Isi Ulang', 'galon', 0);
+        $this->say('halo kak');
+        $this->startOrder($owner);
+        $this->ai->will($this->items(['catalogue_id' => $free, 'text' => 'galon isi ulang', 'quantity' => 2]));
+        $this->say('galon isi ulang 2');
+        $intake = $this->intake();
+        $this->assertSame(['awaiting_admin', 'price'], [$intake->status, $intake->admin_reason]);
+
+        $this->actingAs($owner)->postJson("/api/v1/whatsapp/chats/{$intake->wa_conversation_id}/handled")->assertNoContent();
+        $intake = $this->intake();
+        $this->assertSame(['handed_over', 'admin_handled', null], [$intake->status, $intake->handover_reason, $intake->admin_reason]);
+        $sent = count($this->bot());
+        $this->actingAs($owner)->postJson("/api/v1/whatsapp/intakes/{$intake->ulid}/prices", ['prices' => [0 => 7000]])->assertOk();
+        $this->assertCount($sent, $this->bot()); // pricing it afterwards does not wake the bot up
     }
 
     /** A chat order made and confirmed: the order (pending, no driver yet) */

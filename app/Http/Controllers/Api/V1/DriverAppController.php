@@ -15,6 +15,7 @@ use App\Models\ProofOfDelivery;
 use App\Models\RouteStop;
 use App\Models\Scopes\MerchantScope;
 use App\Services\OrderService;
+use App\Services\Orders\KlotterDeparture;
 use Illuminate\Http\Request;
 
 class DriverAppController extends Controller
@@ -127,8 +128,34 @@ class DriverAppController extends Controller
                     'order'             => $s->order,
                 ]),
                 'pooled_route'        => $pooledRouteData,
+                'departure'           => $this->departureInfo($driver, (int) $merchantId),
             ],
         ]);
+    }
+
+    /** New rule only: the next klotter that has not left yet, for the "Berangkat" button */
+    private function departureInfo(Driver $driver, int $merchantId): array
+    {
+        if (!KlotterDeparture::enabled($merchantId)) {
+            return ['enabled' => false];
+        }
+        $next = KlotterDeparture::nextKlotter($driver);
+
+        return ['enabled' => true, 'next' => $next->isEmpty() ? null : [
+            'order_ids' => $next->pluck('id')->all(), 'count' => $next->count(), 'assigned_at' => $next->first()->assigned_at?->toIso8601String(),
+        ]];
+    }
+
+    /** "Berangkat": the driver leaves with the next klotter (its orders go "Sedang diantar") */
+    public function depart(Request $request, KlotterDeparture $departure)
+    {
+        $driver = $this->getDriver($request);
+        if (!KlotterDeparture::enabled((int) $driver->merchant_id)) {
+            return response()->json(['message' => 'Not used for this business.'], 422);
+        }
+        $left = $departure->depart(KlotterDeparture::nextKlotter($driver), $request->user(), 'Berangkat (driver)');
+
+        return response()->json(['data' => ['departed' => $left]]);
     }
 
     public function updateLocation(Request $request)
@@ -240,6 +267,7 @@ class DriverAppController extends Controller
             }
 
             event(new StopCompleted($stop, $order->fresh(), $driver, $request->user(), 'delivered'));
+            app(KlotterDeparture::class)->afterStopFinished($order->fresh(), $request->user()); // the driver left with this klotter
         } catch (\Throwable $e) {
             report($e);
         }
@@ -272,6 +300,7 @@ class DriverAppController extends Controller
             $assignment->increment('failed_stops');
 
             event(new StopCompleted($stop, $order->fresh(), $driver, $request->user(), 'failed'));
+            app(KlotterDeparture::class)->afterStopFinished($order->fresh(), $request->user());
         } catch (\Throwable $e) {
             report($e);
         }

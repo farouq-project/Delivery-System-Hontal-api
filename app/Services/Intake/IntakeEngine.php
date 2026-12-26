@@ -99,6 +99,7 @@ class IntakeEngine
         'auto_pause' => 'lebih dari 3 kali diteruskan ke admin untuk pesanan ini',
         'admin_stop' => 'dihentikan admin (#stop)',
         'admin_closed' => 'ditutup admin di Hontal',
+        'admin_handled' => 'admin menandai chat sudah ditangani',
     ];
 
     /** The longest catalogue answer, in lines */
@@ -119,6 +120,8 @@ class IntakeEngine
     private bool $ordering = false; // the customer said they want to order ("mau pesan kak")
     private bool $said = false;     // the bot already sent something
     private ?string $asked = null;  // the question already asked in this run
+    /** @var list<string> what the customer asked for that is not in the catalogue, this run */
+    private array $unavailable = [];
     private ?string $prefix = null; // the greeting, put in front of the first message
     private ?WaMessage $lastMessage = null; // the customer's latest text read in this run
     private int $firstNew = PHP_INT_MAX; // the first new customer message of this run
@@ -615,6 +618,9 @@ class IntakeEngine
         $changed = false;
         if ($x->items || ($x->replaceItems && $intake->items)) {
             $changed = $this->applyItems($intake, $x->items, $x->replaceItems);
+            if ($this->unavailable) {
+                $this->notAvailable($intake);
+            }
         }
         if ($x->customerName && $x->customerName !== $intake->customer_name) {
             $intake->update(['customer_name' => Str::limit($x->customerName, 100, '')]);
@@ -675,6 +681,12 @@ class IntakeEngine
                 }
                 continue;
             }
+            if (!$entry && !$catalogue->isEmpty()) {
+                // Not sold here: never added, never asked a quantity or sent to the admin for a price
+                // (that would read as "available"); the customer is told and sees what there is
+                $this->unavailable[] = Str::limit(trim((string) $it['text']), 40, '');
+                continue;
+            }
             $priced = $entry && $entry['price'] > 0;
             $list[] = [
                 'catalogue_id' => $entry['id'] ?? null, 'product_id' => $entry['product_id'] ?? null,
@@ -686,6 +698,30 @@ class IntakeEngine
         }
         $intake->update(['items' => array_values($list)]);
         return $changed;
+    }
+
+    /**
+     * "Sate" where the shop has no sate: "Maaf kak, Sate belum tersedia", the products it has, and (when nothing is
+     * ordered yet) what to order; otherwise the bot goes on with its next question.
+     */
+    private function notAvailable(WaIntake $intake): void
+    {
+        $names = array_values(array_unique(array_filter($this->unavailable)));
+        $this->unavailable = [];
+        if (!$names) {
+            return;
+        }
+        $r = $this->replies($intake);
+        $entries = $this->catalogue($intake)->entries();
+        $lines = array_map(fn (array $e) => "• {$e['name']} — " . IntakeReplies::rupiah($e['price']), array_slice($entries, 0, self::CATALOGUE_LINES));
+        $answer = $r->notAvailable(implode(', ', $names)) . "\n\n" . $r->catalogue(CatalogueQuestions::LIST, $lines, max(0, count($entries) - self::CATALOGUE_LINES));
+        if (!($intake->items ?? []) && $intake->isOpen()) {
+            $intake->update(['pending_question' => 'items', 'status' => 'collecting']);
+            $this->asked = 'items';
+            $this->say($intake, ChatbotTexts::enabled((int) $intake->merchant_id, 'ask_which') ? $answer . "\n\n" . $r->askWhich() : $answer);
+            return;
+        }
+        $this->say($intake, $answer);
     }
 
     private function findItem(array $list, ?array $entry, string $text): ?int
@@ -1093,8 +1129,8 @@ class IntakeEngine
         if ($this->lastMessage) {
             $this->leaveForAdmin($this->lastMessage);
         }
-        $this->alert($intake, 'intake_price', 'Barang belum ada di katalog',
-            'belum ada harga di katalog untuk: ' . implode(', ', $names) . '. Bot belum membalas pelanggan: isi harganya di Pesanan Chat (bot lanjut sendiri) atau balas langsung.');
+        $this->alert($intake, 'intake_price', 'Harga barang belum ada',
+            'belum ada harga untuk: ' . implode(', ', $names) . '. Bot belum membalas pelanggan: isi harganya di Pesanan Chat (bot lanjut sendiri), atau balas langsung lalu tandai sudah ditangani (bot berhenti untuk pesanan ini).');
     }
 
     /**
@@ -1325,7 +1361,7 @@ class IntakeEngine
         if ($tell !== false && $reason !== 'window_closed' && (is_string($tell) || ChatbotTexts::enabled((int) $intake->merchant_id, 'handover'))) {
             $this->say($intake, is_string($tell) ? $tell : $this->replies($intake)->handover());
         }
-        if ($alertNow && !in_array($reason, ['admin_replied', 'admin_stop'], true)) {
+        if ($alertNow && !in_array($reason, ['admin_replied', 'admin_stop', 'admin_handled'], true)) {
             $this->alert($intake, $reason === 'order_change' ? 'intake_change' : 'intake_handover',
                 $reason === 'order_change' ? 'Permintaan perubahan pesanan' : 'Chat pesanan perlu dibantu admin',
                 self::reasonText($reason) . ($quote ? ": {$quote}" : '') . '. Bot berhenti di chat ini; mohon dibalas langsung.');
@@ -1977,6 +2013,21 @@ class IntakeEngine
         });
     }
 
+    /**
+     * "Mark handled" on a chat whose order waits for the admin (a price or an out-of-area location): the admin took
+     * care of it, so the bot steps back for this order (no message to the customer, no new alert) and does not pick
+     * the chat up again by itself later. The admin can start the bot again ("Mulai pesanan" or #bot).
+     */
+    public function adminHandled(WaConversation $conversation): void
+    {
+        $intake = WaIntake::activeFor($conversation->id);
+        if ($intake && $intake->status === 'awaiting_admin') {
+            $this->fresh();
+            $this->handover($intake, 'admin_handled', false, null, false);
+            $intake->update(['admin_reason' => null]); // no "needs a price / approval" notice left behind
+        }
+    }
+
     /** The admin accepts a location outside the delivery radius */
     public function approveArea(WaIntake $intake): void
     {
@@ -2188,6 +2239,7 @@ class IntakeEngine
     {
         $this->heard = $this->changed = $this->chatty = $this->quiet = $this->said = $this->ordering = false;
         $this->asked = $this->prefix = $this->lastMessage = null;
+        $this->unavailable = [];
         $this->firstNew = PHP_INT_MAX;
     }
 
